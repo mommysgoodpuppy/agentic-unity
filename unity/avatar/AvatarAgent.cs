@@ -90,8 +90,14 @@ public static partial class AvatarAgent
     }
     static string Queue => Path.GetFullPath(Path.Combine(Application.dataPath, "../Library/VRUnityAgent"));
     static double nextPoll;
-    static bool busy;
-    static AvatarAgent() { EditorApplication.update += Poll; }
+    static volatile bool busy;
+    static AvatarAgent()
+    {
+        EditorApplication.update += Poll;
+        if (!Application.isBatchMode)
+            livePump = new AvatarAgentLivePump(Queue, () => busy, Poll);
+    }
+    static readonly AvatarAgentLivePump livePump;
 
     // Startup entry point for the interactive preview; never saves the old scene.
     public static void OpenLive()
@@ -386,6 +392,31 @@ public static partial class AvatarAgent
         r.sourceId = r.avatars.Single(a => a.id == GlobalObjectId.GetGlobalObjectIdSlow(
             source.GetComponents<Component>().First(c => c != null && c.GetType().FullName == "VRC.SDK3.Avatars.Components.VRCAvatarDescriptor")).ToString()).id;
         r.sceneDirty = source.scene.isDirty;
+        if (req.command == "invoke")
+        {
+            RequireDraft(source.scene.path);
+            // A trusted project helper owns its Undo, validation and saving behavior.
+            int separator = req.label?.LastIndexOf('.') ?? -1;
+            if (separator <= 0 || separator == req.label.Length - 1)
+                throw new ArgumentException("invoke label must be Namespace.Type.Method (or Type.Method)");
+            string typeName = req.label.Substring(0, separator);
+            var types = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(typeName))
+                .Where(t => t != null).Distinct().ToArray();
+            if (types.Length != 1) throw new ArgumentException("Expected exactly one loaded editor type: " + typeName);
+            var method = types[0].GetMethod(req.label.Substring(separator + 1),
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static, null,
+                new[] { typeof(GameObject), typeof(string) }, null);
+            if (method == null || method.ReturnType != typeof(string) || method.ContainsGenericParameters)
+                throw new ArgumentException("invoke requires public static string Method(GameObject avatar, string argument)");
+            try { r.notes.Add((string)method.Invoke(null, new object[] { source, req.previewLabel }) ?? ""); }
+            catch (System.Reflection.TargetInvocationException e)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException ?? e).Throw();
+                throw;
+            }
+            r.sceneDirty = source.scene.isDirty;
+            return r;
+        }
         if (req.command == "inspect") { Inspect(source, r); return r; }
         if (req.command == "audit-meshes") return AuditMeshes(source, req, r);
         if (req.command == "swap-meshes") return SwapMeshes(source, req, r);

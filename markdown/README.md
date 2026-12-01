@@ -29,8 +29,9 @@ vrmodem's protocol and ShaderEmu's emulator, which are projects of their own.
 
 ## Open
 
-- What makes a live request sit unclaimed until Unity is in front. It's reported to happen sometimes, but wasn't
-  reproduced with the editor minimized.
+- Verify the live queue's background wakeup against a real focus-loss stall. It now posts to Unity's main-thread
+  context and uses the optional thread-safe `SignalTick` binding; previously the queue depended on editor updates
+  alone. The original stall wasn't reproduced with the editor minimized.
 - Optimizer on an avatar that exercises Meshia and PhysBone merging. The Robot sample's one mesh counts as its
   face, so it's kept, and it has too few PhysBones to merge.
 - `AgentWorldBuild.Export` in Unity, and against the latest Worlds SDK.

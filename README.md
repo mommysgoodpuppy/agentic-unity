@@ -95,6 +95,13 @@ an agent can update it, if you allow that.
 - **Windows and macOS are untested.** The editor lookup handles them, and on those systems the Linux-only
   `-force-vulkan` is left out. `vrchat_local_test.py`, `copy_unity_project.py` and save snapshots are
   Linux/macOS-minded (Steam and Proton paths, `findmnt`, `/bin/sh`).
+- **Live queue background wakeup:** compiled against Unity 2022.3.22f1. Recovery from a real focus-loss stall
+  has not yet been checked in an open editor.
+- **Focus fallback:** Python backend/cleanup tests and headless QML tests of window selection and restoration
+  pass. Actual focus switching and stall recovery in KWin remain unverified. Only KDE Plasma 6 is supported.
+- **`invoke` and `AvatarAgentSize`:** the current public versions compile with the avatar helpers against
+  Unity 2022.3.22f1 and installed avatar packages. The size report's private predecessor was used for a real
+  SDK build; these public versions have not yet been run in Unity.
 
 Some helpers rest on assumptions from the avatars they were made for. Inspect the result rather
 than trusting a clean exit.

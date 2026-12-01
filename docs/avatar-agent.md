@@ -27,11 +27,26 @@ uv run tools/avatar_agent.py /path/to/Project recipe.json --batch
 uv run tools/avatar_agent.py /path/to/Project recipe.json
 ```
 
-**If a live request sits unclaimed,** Unity may need bringing to the front. This happens only some of the time, and
-the cause isn't pinned down. In one Linux test, requests were answered in about 0.5 s with the editor minimized,
-including a render. Unity normally notices changed scripts only when it gets focus, and the queue waits while it
-compiles. A `refresh` request picked up a changed script without anyone touching the editor, but the window
-un-minimized itself during that. So try `refresh` after changing helpers, and expect the window to pop up.
+The live queue checks for pending requests on a background timer and posts work to Unity's main thread.
+On Unity versions exposing the internal, thread-safe `EditorApplication.SignalTick` binding (including 2022.3),
+it also wakes the editor loop without bringing Unity to the front. Callbacks are coalesced while the editor is
+busy; recipes still wait during compilation, asset import and Play mode. The normal editor update hook remains
+as a fallback if that internal binding is unavailable. This mitigation has been compiled against Unity 2022.3;
+it has not yet been verified against a real focus-loss stall.
+
+If a request remains **unclaimed for five seconds**, the Python driver also tries a focus fallback on
+**KDE Plasma 6** (Wayland or X11, with `qdbus6`/`qdbus-qt6`). It resolves the exact project's editor
+process, briefly focuses its matching main window for three seconds, then restores the previous window
+and Unity's minimized state. If you switch apps during the hold, it leaves your choice alone. Retries
+back off to at most once per minute; claimed requests are never replayed or nudged by this fallback.
+Use `--no-focus-fallback` or `AGENTIC_UNITY_DISABLE_FOCUS_NUDGE=1` to disable it. Other desktops and
+operating systems currently use the editor-side wakeup only. A successful KWin script submission does
+not prove that a window matched or that Unity resumed.
+
+**If a live request still sits unclaimed,** check for compilation, import or a modal dialog, then try bringing Unity
+to the front. Newly installed helpers must first be imported by Unity; it normally notices changed scripts when
+it gets focus. Try `refresh` after changing helpers if the previous queue is still responsive. Refresh/import can
+itself pop up the editor window.
 
 The launcher picks the project's recorded editor version; `--editor` or `$UNITY_EDITOR` overrides it.
 Success means both a clean editor exit and an `ok` report. A live request that times out unclaimed is
@@ -70,6 +85,19 @@ avatar; without it, the single active avatar is used, and more than one is an er
 | `attach-prefab`, `place-prefab` | Instantiate a prefab under a guarded anchor |
 | `add-toggle`, `add-fury-slider` | Add a Modular Avatar toggle, saving its target in the off state; add a VRCFury blendshape slider |
 | `upload` | Live: build and upload through the SDK panel. Needs the owner's say-so |
+| `invoke` | Run an already installed, trusted project editor helper on a generated draft; see below |
+
+`invoke` lets personal scripts stay in the user's project while using the shared queue. `label` names
+the fully qualified type and method; the method must be `public static string Method(GameObject avatar,
+string argument)`. `previewLabel` supplies the argument. For example:
+
+```json
+{"command":"invoke","label":"MyProject.Tools.CheckDraft","previewLabel":"quick"}
+```
+
+The helper receives the selected avatar and returns a note. It owns validation, Undo, and saving;
+`invoke` does not wrap it in a transaction or automatically save. Only run code you trust. Both live
+and batch invocation require an avatar scene under `Assets/VRUnityGenerated/`.
 
 `edit` takes `edits`, each with `path`, `expectedName`, and `kind`:
 
@@ -107,6 +135,15 @@ proportions; positions, body masks and conflicting clothes are further explicit 
 
 `preview` and `closeup` show authoring state: they do **not** run the SDK's build, so MA and VRCFury
 haven't been applied. A good preview isn't a good build.
+
+## Bundle size without uploading
+
+`AvatarAgentSize.Run` is batch-only. With the project closed, run it with `-avatarScene` and a private
+`-logFile`, using the project's Unity version and normal graphics arguments. It builds through the
+SDK without uploading, measures the compressed bundle and an uncompressed recompression, then lists
+the preprocessed avatar's dependency sizes in `[AvatarAgentSize]` log lines. It never saves the scene.
+`-skipBuild` skips the bundle measurement and only estimates dependency sizes. Dependency memory
+estimates are diagnostic; they are not the measured uncompressed bundle size or an upload validation.
 
 ## Taking in a package
 

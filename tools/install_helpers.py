@@ -58,6 +58,8 @@ def main():
             target.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
     print(f"{changed} file(s) {'would change' if args.dry_run else 'changed'}.")
+    if args.kind == "avatar" and sys.platform.startswith("linux") and not any(shutil.which(q) for q in ("qdbus6", "qdbus-qt6")):
+        print("Note: no qdbus6/qdbus-qt6; optional KDE Plasma 6 live focus fallback is unavailable. Normal queue and batch operation still work.")
     for package, used_by in OPTIONAL[args.kind].items():
         if package not in installed:
             print(f"Note: no {package}, which {used_by} needs. See docs/dependencies.md.")

@@ -59,7 +59,7 @@ def display_env():
         out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True).stdout
         for line in out.splitlines():
             key, _, value = line.partition("=")
-            if key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"):
+            if key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
                 env[key] = value
     return env
 

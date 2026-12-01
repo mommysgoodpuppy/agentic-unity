@@ -87,6 +87,7 @@ The optional base-mesh step adds more:
 | Tool | Needs besides `uv` |
 | --- | --- |
 | `avatar_agent.py`, `install_helpers.py`, `inspect_avatar_package.py` | Nothing |
+| Live queue focus fallback | Optional: KDE Plasma 6 and `qdbus6` or `qdbus-qt6` on Linux. Missing support disables only focus nudging; normal queue operation, batch mode and optimization don't need it |
 | `init_snapshots.py`, and the snapshot hook | `git`. The hook also needs `/bin/sh`, so Linux or macOS |
 | `compare_optimized.py`, `audit_base_mesh_uv.py`, `plot_avatar_sections.py` | Nothing beyond `uv run` |
 | `copy_unity_project.py` | `findmnt` (Linux) |
