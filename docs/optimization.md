@@ -35,16 +35,60 @@ variant's blueprint ID is cleared so its first upload needs a new slot.
 | stats | SDK stats of the built variant and source |
 | render | Source and variant in 15 poses and 16 views (`--render-fast` strips heavy animators on the temporary render clone). `compare_optimized.py` flags new back faces, lost silhouette and bad normals |
 
-### Custom decimator plugins
-
-`AvatarAgentOptimize` supports pluggable decimation backends via `AvatarAgentOptimize.IAvatarAgentDecimator` (`ApiVersion = 1`) and `AvatarAgentOptimize.RegisterDecimator(plugin)` from `[InitializeOnLoad]`. Install an external plugin script alongside the built-in helpers with `install_helpers.py --extra-dir <dir>` (or `AGENTIC_UNITY_EXTRA_DIRS`), then select it with `--decimator <name>` and pass plugin-specific settings via repeatable `--decimator-opt KEY=VALUE` flags.
-
 `summary.json` should show no new unresolved animation bindings, and only the fixed-on toggles'
 parameters removed.
 
 **Automatic cuts are opt-in for a reason.** On the avatar this came from they deleted things that
 mattered, and hand-placed cutters did better. `--spatial-cuts` takes a JSON list of MA Mesh Cutter
 boxes. `AvatarAgentOptimizeAudit` exports geometry to help place them.
+
+## Custom decimator plugins
+
+By default `optimize_avatar.py` uses upstream Meshia (`--decimator stock`). You can also plug in
+another decimation backend without modifying this repo.
+
+### Installing a plugin
+
+1. Install the base avatar helpers first:
+   ```sh
+   uv run tools/install_helpers.py /path/to/Project --kind avatar
+   ```
+2. Install the backend's Unity package (via ALCOM/VCC, a local `Packages/<pkg>` folder, or a
+   `file:` entry in `Packages/manifest.json`) and copy its editor adapter `.cs` file into
+   `Assets/VRUnityAgent/Editor/`:
+   - **From a folder of extra `.cs` plugins:**
+     ```sh
+     uv run tools/install_helpers.py /path/to/Project --kind avatar --extra-dir /path/to/plugins
+     ```
+     You can also set `AGENTIC_UNITY_EXTRA_DIRS` (path-separated, like `PATH`) so future
+     `install_helpers.py` runs pick up the same plugin folder automatically.
+   - **From a self-contained addon archive:** unzip it and run its included `install.py`
+     (`python3 install.py /path/to/Project`), which installs both the Unity package and the
+     adapter script into `Assets/VRUnityAgent/Editor/`.
+3. If the warm headless worker is already running, restart it so Unity loads the new package and
+   compiles the adapter:
+   ```sh
+   uv run tools/unity_worker.py /path/to/Project stop
+   uv run tools/unity_worker.py /path/to/Project start
+   ```
+4. Pass `--decimator <name>` (and any repeatable `--decimator-opt KEY=VALUE` flags supported by
+   that plugin) to `optimize_avatar.py`:
+   ```sh
+   uv run tools/optimize_avatar.py /path/to/Project Assets/VRUnityGenerated/MyAvatar.unity \
+       --rank Poor --decimator <name> --decimator-opt key=value --bake-meshes
+   ```
+
+To update later, re-run the same `install_helpers.py --extra-dir ...` or `install.py` command and
+restart the warm worker; existing `.meta` files are preserved.
+
+### Writing a plugin
+
+Implement `AvatarAgentOptimize.IAvatarAgentDecimator` (`ApiVersion => 1`, `Name`,
+`IsSimplifierComponent`, `ApplyDecimate`) in a single Editor `.cs` file and register it from a
+static constructor marked `[InitializeOnLoad]` via `AvatarAgentOptimize.RegisterDecimator(plugin)`.
+Read plugin options from `cfg.GetDecimatorOpt(key, fallback)` / `cfg.GetDecimatorOpts(key)`.
+Because `BakeMeshes` discovers simplifiers through `IsSimplifierComponent`, `--bake-meshes` works
+automatically with any registered plugin.
 
 ## Choosing tools
 
