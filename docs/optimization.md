@@ -12,25 +12,32 @@ Tool versions and the rank limits were checked in October 2026. Check them again
 uv run tools/optimize_avatar.py /path/to/Project Assets/VRUnityGenerated/MyAvatar.unity \
     --fixed-on "Jacket=Outfit/Jacket"     # big overlaid clothing, kept always on
 # Options: --rank Poor|Medium, --keep-full PATH, --base-mesh RENDERER=ASSET, --spatial-cuts FILE,
-#          --slot-from SCENE, --no-render, --resume REPORT_DIR --from STAGE, and see --help
+#          --inflate RENDERER=MM, --bake-meshes, --render-fast, --decimator NAME,
+#          --decimator-opt KEY=VALUE, --slot-from SCENE, --upload, --cold, --no-render,
+#          --resume REPORT_DIR --from STAGE, and see --help
 ```
 
-Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and Unity closed. Each stage is a separate headless run
-(about 20 to 30 s to start; about 10 to 12 minutes in all on the tested avatar).
+Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and the interactive Unity editor closed. By default the driver uses a persistent warm headless Unity worker (`tools/unity_worker.py`) and batches stages into one invocation (`--cold` falls back to one-shot headless launches). Source stats are content-hash cached under `~/UnityAgentReports/optimize/_source-cache/`.
 
 Output: a dated scene at `Assets/VRUnityGenerated/Optimized/<scene>-<Rank>-<date>.unity`, and reports,
 renders and contact sheets under `~/UnityAgentReports/optimize/<label>/`. Read `summary.json` first.
-Nothing is uploaded, and the variant's blueprint ID is cleared, so its first upload needs a new slot.
+Nothing is uploaded unless `--upload` and `--slot-from` are both passed; without `--slot-from`, the
+variant's blueprint ID is cleared so its first upload needs a new slot.
 
 | Stage | What it does |
 | --- | --- |
 | variant | Copy the scene, rename, clear the blueprint ID. Fix `--fixed-on` clothing on. Add root MA Mesh Settings (so merged meshes light alike) and AAO Trace and Optimize |
 | analyze | Optional hidden-surface cuts, **off unless you pass `--automatic-cuts`** |
 | probe | On a built copy, count triangles per renderer, PhysBones, animation bindings, parameters |
-| autophysbones | If over the limit, AAO Merge PhysBone for sibling chains with identical settings |
-| decimate | Meshia cascading simplifier at a uniform ratio, keeping the face and borders. Rescaled and rebuilt if still over |
+| autophysbones | If over the limit, AAO Merge PhysBone for sibling chains with identical settings (skipping chains with nested child PhysBones) |
+| decimate | Apply optional `--inflate` offsets, then add a cascading simplifier (stock Meshia by default, or any registered `IAvatarAgentDecimator` plugin). Rescaled and rebuilt if still over |
+| bake-meshes | Optional (`--bake-meshes`): bake simplified meshes under `BakedMeshes/` with blendshapes intact and remove the runtime simplifier so subsequent uploads skip decimation; re-running `decimate` restores originals automatically |
 | stats | SDK stats of the built variant and source |
-| render | Source and variant in 15 poses and 16 views. `compare_optimized.py` flags new back faces, lost silhouette and bad normals |
+| render | Source and variant in 15 poses and 16 views (`--render-fast` strips heavy animators on the temporary render clone). `compare_optimized.py` flags new back faces, lost silhouette and bad normals |
+
+### Custom decimator plugins
+
+`AvatarAgentOptimize` supports pluggable decimation backends via `AvatarAgentOptimize.IAvatarAgentDecimator` (`ApiVersion = 1`) and `AvatarAgentOptimize.RegisterDecimator(plugin)` from `[InitializeOnLoad]`. Install an external plugin script alongside the built-in helpers with `install_helpers.py --extra-dir <dir>` (or `AGENTIC_UNITY_EXTRA_DIRS`), then select it with `--decimator <name>` and pass plugin-specific settings via repeatable `--decimator-opt KEY=VALUE` flags.
 
 `summary.json` should show no new unresolved animation bindings, and only the fixed-on toggles'
 parameters removed.

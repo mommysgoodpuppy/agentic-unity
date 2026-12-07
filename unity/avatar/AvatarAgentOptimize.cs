@@ -37,6 +37,28 @@ public static class AvatarAgentOptimize
     [Serializable] public class HandControl { public string name, mesh, mode; public string[] disableObjects = new string[0]; }
     [Serializable] public class CutBoneProtection { public string renderer; public string[] bones = new string[0]; }
     [Serializable] public class DecimationTarget { public string renderer; public int triangles; }
+    [Serializable] public class InflateSpec { public string renderer; public float mm; }
+    [Serializable] public class DecimatorOpt { public string key; public string value; }
+    public interface IAvatarAgentDecimator
+    {
+        int ApiVersion { get; }
+        string Name { get; }
+        bool IsSimplifierComponent(Component c);
+        DecimateReport ApplyDecimate(Config cfg, Scene scene, GameObject avatar, Transform root, StatsReport probe, HashSet<string> keepFull, Action<string> note);
+    }
+
+    static readonly Dictionary<string, IAvatarAgentDecimator> registeredDecimators = new Dictionary<string, IAvatarAgentDecimator>(StringComparer.OrdinalIgnoreCase);
+
+    public static void RegisterDecimator(IAvatarAgentDecimator plugin)
+    {
+        if (plugin == null || string.IsNullOrEmpty(plugin.Name)) return;
+        if (plugin.ApiVersion != 1)
+        {
+            Debug.LogError($"[AvatarAgentOptimize] Decimator plugin '{plugin.Name}' targets ApiVersion {plugin.ApiVersion}, expected 1. Please update the plugin.");
+            return;
+        }
+        registeredDecimators[plugin.Name] = plugin;
+    }
     // PhysBones merged into one AAO Merge PhysBone under `parent` (Make Children of Me). Their settings
     // must match except endpoint positions, which become real end bones (AAO "Clear").
     [Serializable] public class PhysBoneMerge { public string name, parent; public string[] sources = new string[0]; }
@@ -45,6 +67,8 @@ public static class AvatarAgentOptimize
     public class Config
     {
         public string source, variant, assetDir, avatarName, reportDir, rank = "Poor";
+        // Optional cached stats-source.json path keyed by source scene hash/mtime, to avoid rebuilding the source every run.
+        public string sourceStatsCache = "";
         // An earlier optimized scene of the same variant whose upload slot (blueprint ID) this one continues.
         // Without it the copied ID is cleared and the first upload creates a new slot.
         public string slotFrom = "";
@@ -55,6 +79,11 @@ public static class AvatarAgentOptimize
         public bool renderNoDecimation = false;      // QA only: inspect cuts independently of simplifier damage
         public bool renderUncovered = true;
         public bool renderAuditBody = false;
+        public bool renderFast = false;              // QA only: strip heavy animator controllers on temporary render clone
+        public bool renderSkipSource = false;        // QA only: reuse/skip source render set when only variant changed
+        public string[] renderHidePaths = new string[0];       // QA only: disable these renderer paths on the render clone (e.g. "Shoose")
+        public string[] renderZeroBlendshapes = new string[0]; // QA only: zero these blendshapes on the render clone (e.g. "Foot_L")
+        public InflateSpec[] inflateMeshes = new InflateSpec[0];
         // The body renderer, relative to the avatar root, for the hand controls and the body audit.
         public string bodyRenderer = "Body";
         public SpatialCut[] spatialCuts = new SpatialCut[0];
@@ -70,13 +99,30 @@ public static class AvatarAgentOptimize
         public int triangleTarget = 68000;
         public int minCut = 200;                     // auto cuts smaller than this many triangles are dropped
         public bool normalizeMeshSettings = true;    // root MA Mesh Settings + common renderer flags, so AAO can merge meshes
+        public bool stripSps = false;                // remove VRCFury SPS sockets/plugs and Horn SPS toggle (saves ~2 material slots + lights each)
+        public bool d4rkNaNimation = false;          // fallback: d4rkAvatarOptimizer skinned-mesh merge with NaNimation only (no shader/material rewrite)
         public int physBoneLimit = 32;               // autophysbones merges until the built count is within this
         public float ratioScale = 1f;                // decimate: extra factor on the computed ratio (driver iteration)
         public DecimationTarget[] decimationTargets = new DecimationTarget[0];
         // decimate: budget share grows with size^sizeExponent (1 = uniform ratio; lower spares small, detailed
         // meshes such as ribbons and shoes and takes more from large ones).
         public float sizeExponent = 0.65f;
-        // decimate: Meshia options. SmartLink (welding nearby unconnected vertices) is off: it fused hair strands
+        // decimate: engine selection ("stock" = com.ramtype0.meshia, or any registered IAvatarAgentDecimator plugin).
+        public string decimator = "stock";
+        public DecimatorOpt[] decimatorOptions = new DecimatorOpt[0];
+        public string GetDecimatorOpt(string key, string fallback = null)
+        {
+            if (decimatorOptions == null) return fallback;
+            for (int i = decimatorOptions.Length - 1; i >= 0; i--)
+                if (decimatorOptions[i] != null && string.Equals(decimatorOptions[i].key, key, StringComparison.OrdinalIgnoreCase))
+                    return decimatorOptions[i].value;
+            return fallback;
+        }
+        public string[] GetDecimatorOpts(string key) =>
+            (decimatorOptions ?? new DecimatorOpt[0])
+                .Where(o => o != null && string.Equals(o.key, key, StringComparison.OrdinalIgnoreCase))
+                .Select(o => o.value).ToArray();
+        // decimate: stock Meshia options. SmartLink (welding nearby unconnected vertices) is off: it fused hair strands
         // and fingers into dark, broken shading. minNormalDot refuses collapses that tilt faces too far.
         public bool meshiaSmartLink = false, meshiaPreserveCurvature = true;
         public float meshiaMinNormalDot = 0.6f;
@@ -121,39 +167,100 @@ public static class AvatarAgentOptimize
 
     public static void Run()
     {
-        int code = 1;
+        var configPath = Arg("-optConfig");
+        var stagesArg = Arg("-optStages");
+        var stageList = !string.IsNullOrEmpty(stagesArg)
+            ? stagesArg.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).ToArray()
+            : new[] { Arg("-optStage") };
+        bool dryRun = Environment.GetEnvironmentVariable("VRUNITY_UPLOAD_DRY") == "1";
+        RunStagesInProcess(configPath, stageList, dryRun, (ok, _) => EditorApplication.Exit(ok ? 0 : 1));
+    }
+
+    public static void RunStagesInProcess(string configPath, string[] stageList, bool dryRunUpload, Action<bool, string> onDone)
+    {
+        bool handoffAsync = false;
         try
         {
-            var configPath = Arg("-optConfig") ?? throw new ArgumentException("pass -optConfig");
+            if (string.IsNullOrEmpty(configPath)) throw new ArgumentException("pass -optConfig");
+            if (stageList == null || stageList.Length == 0 || stageList.Any(string.IsNullOrEmpty))
+                throw new ArgumentException("pass -optStage or -optStages");
             var cfg = JsonUtility.FromJson<Config>(File.ReadAllText(configPath));
-            var stage = Arg("-optStage") ?? throw new ArgumentException("pass -optStage");
-            Validate(cfg, stage);
             Directory.CreateDirectory(cfg.reportDir);
-            switch (stage)
+            GameObject sharedVariantCopy = null;
+            try
             {
-                case "variant": Variant(cfg); break;
-                case "analyze": Analyze(cfg); break;
-                case "spatial": SpatialCuts(cfg); break;
-                case "manual-check": SpatialCuts(cfg); Stats(cfg, "stats"); Render(cfg); break;
-                case "physbones": PhysBones(cfg); break;
-                case "autophysbones": AutoPhysBones(cfg); break;
-                case "probe": Stats(cfg, "probe"); break;
-                case "breakdown": Stats(cfg, "breakdown"); break;
-                case "decimate": Decimate(cfg); break;
-                case "targets": SetDecimationTargets(cfg); break;
-                case "body-check": SetDecimationTargets(cfg); Stats(cfg, "stats"); Render(cfg); break;
-                case "stats": Stats(cfg, "stats"); break;
-                case "measure": Stats(cfg, "measure"); break;
-                case "slot": Slot(cfg); break;  // build and measure `variant` only; any scene, never saved
-                case "render": Render(cfg); break;
-                case "hands": RenderHandControls(cfg); break;
-                default: throw new ArgumentException("Unknown stage " + stage);
+            for (int si = 0; si < stageList.Length; si++)
+            {
+                var stage = stageList[si];
+                bool nextIsRender = si + 1 < stageList.Length && stageList[si + 1] == "render";
+                notes.Clear();
+                Validate(cfg, stage);
+                switch (stage)
+                {
+                    case "variant": Variant(cfg); break;
+                    case "analyze": Analyze(cfg); break;
+                    case "spatial": SpatialCuts(cfg); break;
+                    case "manual-check":
+                        SpatialCuts(cfg);
+                        var mcCopy = Stats(cfg, "stats", keepCopy: true);
+                        try { Render(cfg, mcCopy); } finally { if (mcCopy != null) UnityEngine.Object.DestroyImmediate(mcCopy); }
+                        break;
+                    case "physbones": PhysBones(cfg); break;
+                    case "autophysbones": AutoPhysBones(cfg); break;
+                    case "autophysbones-if-needed":
+                        var pbProbe = JsonUtility.FromJson<StatsReport>(File.ReadAllText(Path.Combine(cfg.reportDir, "probe.json")));
+                        if (pbProbe.physBoneComponents > cfg.physBoneLimit)
+                        {
+                            AutoPhysBones(cfg);
+                            if (string.Equals(cfg.decimator, "stock", StringComparison.OrdinalIgnoreCase))
+                            { notes.Clear(); Stats(cfg, "probe"); }
+                        }
+                        else Note($"PhysBones {pbProbe.physBoneComponents} already within {cfg.physBoneLimit}; skipping autophysbones");
+                        break;
+                    case "probe": Stats(cfg, "probe"); break;
+                    case "breakdown": Stats(cfg, "breakdown"); break;
+                    case "decimate": Decimate(cfg); break;
+                    case "bake-meshes": BakeMeshes(cfg); break;
+                    case "targets": SetDecimationTargets(cfg); break;
+                    case "body-check":
+                        SetDecimationTargets(cfg);
+                        var bcCopy = Stats(cfg, "stats", keepCopy: true);
+                        try { Render(cfg, bcCopy); } finally { if (bcCopy != null) UnityEngine.Object.DestroyImmediate(bcCopy); }
+                        break;
+                    case "stats":
+                        if (sharedVariantCopy != null) { UnityEngine.Object.DestroyImmediate(sharedVariantCopy); sharedVariantCopy = null; }
+                        sharedVariantCopy = Stats(cfg, "stats", keepCopy: nextIsRender && !cfg.renderNoDecimation && !cfg.renderFast);
+                        break;
+                    case "measure": Stats(cfg, "measure"); break;
+                    case "slot": Slot(cfg); break;  // build and measure `variant` only; any scene, never saved
+                    case "render":
+                        Render(cfg, sharedVariantCopy);
+                        if (sharedVariantCopy != null) { UnityEngine.Object.DestroyImmediate(sharedVariantCopy); sharedVariantCopy = null; }
+                        break;
+                    case "hands": RenderHandControls(cfg); break;
+                    case "upload":
+                        if (sharedVariantCopy != null) { UnityEngine.Object.DestroyImmediate(sharedVariantCopy); sharedVariantCopy = null; }
+                        var st = JsonUtility.FromJson<StatsReport>(File.ReadAllText(Path.Combine(cfg.reportDir, "stats.json")));
+                        if (st.overall == "VeryPoor" || (cfg.rank == "Medium" && st.overall == "Poor"))
+                            throw new InvalidOperationException($"Refusing upload: built rank {st.overall} does not meet target {cfg.rank}");
+                        Log("DONE " + stage + " (handing off to AvatarAgentBatch.UploadSceneAsync)");
+                        handoffAsync = true;
+                        AvatarAgentBatch.UploadSceneAsync(cfg.variant, dryRunUpload, onDone);
+                        break;
+                    default: throw new ArgumentException("Unknown stage " + stage);
+                }
+                if (!handoffAsync) Log("DONE " + stage);
             }
-            Log("DONE " + stage);
-            code = 0;
+            }
+            finally { if (sharedVariantCopy != null) UnityEngine.Object.DestroyImmediate(sharedVariantCopy); }
+            if (!handoffAsync) onDone(true, null);
         }
-        catch (Exception e) { Debug.LogException(e); Log("FAILED: " + e.Message); }
-        EditorApplication.Exit(code);
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            Log("FAILED: " + e.Message);
+            if (!handoffAsync) onDone(false, e.Message);
+        }
     }
 
     // Freeze an exact save snapshot for QA while another session continues authoring the source.
@@ -213,7 +320,7 @@ public static class AvatarAgentOptimize
         return t;
     }
 
-    static string RelPath(Transform t, Transform root)
+    public static string RelPath(Transform t, Transform root)
     {
         var parts = new List<string>();
         for (; t != null && t != root; t = t.parent) parts.Add(t.name);
@@ -222,13 +329,19 @@ public static class AvatarAgentOptimize
         return string.Join("/", parts);
     }
 
-    static Type FindType(string fullName)
+    public static Type FindType(string fullName)
     {
         var type = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(fullName, false)).FirstOrDefault(t => t != null);
         return type ?? throw new InvalidOperationException("Type not found (package missing?): " + fullName);
     }
 
+    public static Type TryFindType(string fullName) =>
+        AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(fullName, false)).FirstOrDefault(t => t != null);
+
     static bool IsType(Component c, string fullName) => c != null && c.GetType().FullName == fullName;
+    static bool IsMeshiaType(Component c) =>
+        c != null && (c.GetType().FullName.StartsWith("Meshia.MeshSimplification.")
+            || registeredDecimators.Values.Any(p => p.IsSimplifierComponent(c)));
     const string TraceAndOptimizeType = "Anatawa12.AvatarOptimizer.TraceAndOptimize";
     const string RemoveMeshByMaskType = "Anatawa12.AvatarOptimizer.RemoveMeshByMask";
     const string MeshiaCascadeType = "Meshia.MeshSimplification.Ndmf.MeshiaCascadingAvatarMeshSimplifier";
@@ -325,7 +438,7 @@ public static class AvatarAgentOptimize
         WriteReport(cfg, "spatial", new SimpleReport { stage = "spatial", scene = cfg.variant, notes = notes.ToArray() });
     }
 
-    static int Triangles(Mesh mesh)
+    public static int Triangles(Mesh mesh)
     {
         if (mesh == null) return 0;
         long n = 0;
@@ -335,7 +448,7 @@ public static class AvatarAgentOptimize
 
     // TryGetComponent: GetComponent's missing-component placeholder is not C# null, so `?.` would throw on it
     // (e.g. particle renderers).
-    static Mesh MeshOf(Renderer r) => r is SkinnedMeshRenderer s ? s.sharedMesh
+    public static Mesh MeshOf(Renderer r) => r is SkinnedMeshRenderer s ? s.sharedMesh
         : r is MeshRenderer && r.TryGetComponent<MeshFilter>(out var f) ? f.sharedMesh : null;
 
     // A built copy of the avatar, as the SDK would upload it. `prepare` runs on the copy first.
@@ -354,7 +467,13 @@ public static class AvatarAgentOptimize
         {
             if (c == null) continue;
             var n = c.GetType().FullName;
-            if (n.StartsWith("Anatawa12.AvatarOptimizer.") || n.StartsWith("Meshia.MeshSimplification.")) UnityEngine.Object.DestroyImmediate(c);
+            if (n.StartsWith("Anatawa12.AvatarOptimizer.") || IsMeshiaType(c)) UnityEngine.Object.DestroyImmediate(c);
+            else if (c.GetType().Name == "d4rkAvatarOptimizer")
+            {
+                var so = new SerializedObject(c);
+                var p = so.FindProperty("settings.ApplyOnUpload") ?? so.FindProperty("ApplyOnUpload");
+                if (p != null) { p.boolValue = false; so.ApplyModifiedPropertiesWithoutUndo(); }
+            }
         }
     }
 
@@ -370,7 +489,7 @@ public static class AvatarAgentOptimize
 
     static void NoDecimation(GameObject copy)
     {
-        foreach (var c in copy.GetComponentsInChildren<Component>(true).Where(c => c != null && c.GetType().FullName.StartsWith("Meshia.MeshSimplification.")))
+        foreach (var c in copy.GetComponentsInChildren<Component>(true).Where(IsMeshiaType))
             UnityEngine.Object.DestroyImmediate(c);
     }
 
@@ -421,6 +540,7 @@ public static class AvatarAgentOptimize
             Note($"Fixed on: {f.target} (removed toggle object {f.toggle}; target now active)");
         }
 
+        if (cfg.stripSps) StripSps(avatar);
         if (cfg.normalizeMeshSettings) NormalizeMeshSettings(avatar);
         if (!avatar.GetComponents<Component>().Any(c => IsType(c, TraceAndOptimizeType)))
         {
@@ -430,12 +550,72 @@ public static class AvatarAgentOptimize
         foreach (var d in avatar.GetComponentsInChildren<Component>(true).Where(c => c != null && c.GetType().Name == "d4rkAvatarOptimizer"))
         {
             var so = new SerializedObject(d);
-            var p = so.FindProperty("ApplyOnUpload");
-            if (p != null && p.boolValue) { p.boolValue = false; so.ApplyModifiedPropertiesWithoutUndo(); }
-            Note("d4rkAvatarOptimizer stays present with ApplyOnUpload off");
+            Action<string, bool> setBool = (name, val) =>
+            {
+                var p = so.FindProperty("settings." + name) ?? so.FindProperty(name);
+                if (p == null) return;
+                if (p.propertyType == SerializedPropertyType.Integer) p.intValue = val ? 1 : 0;
+                else if (p.propertyType == SerializedPropertyType.Boolean) p.boolValue = val;
+            };
+            if (cfg.d4rkNaNimation)
+            {
+                setBool("ApplyOnUpload", true);
+                setBool("MergeSkinnedMeshes", true);
+                setBool("MergeSkinnedMeshesWithNaNimation", true);
+                setBool("MergeSkinnedMeshesWithShaderToggle", false);
+                setBool("MergeSkinnedMeshesSeparatedByDefaultEnabledState", false);
+                setBool("MergeStaticMeshesAsSkinned", false);
+                setBool("MergeDifferentPropertyMaterials", false);
+                setBool("MergeSameDimensionTextures", false);
+                setBool("MergeMainTex", false);
+                setBool("OptimizeFXLayer", false);
+                setBool("DeleteUnusedAnimatorParameters", false);
+                setBool("DisablePhysBonesWhenUnused", false);
+                setBool("MergeSameRatioBlendShapes", false);
+                setBool("DeleteUnusedComponents", false);
+                setBool("DeleteUnusedGameObjects", false);
+                setBool("WritePropertiesAsStaticValues", false);
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Note("d4rkAvatarOptimizer enabled for skinned-mesh NaNimation merge only (no shader/material rewrite)");
+            }
+            else
+            {
+                setBool("ApplyOnUpload", false);
+                so.ApplyModifiedPropertiesWithoutUndo();
+                Note("d4rkAvatarOptimizer stays present with ApplyOnUpload off");
+            }
         }
         if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
         WriteReport(cfg, "variant", new SimpleReport { stage = "variant", scene = cfg.variant, notes = notes.ToArray() });
+    }
+
+    static void StripSps(GameObject avatar)
+    {
+        var root = avatar.transform;
+        var toDestroy = new HashSet<GameObject>();
+        foreach (var c in avatar.GetComponentsInChildren<Component>(true))
+        {
+            if (c == null) continue;
+            var n = c.GetType().Name;
+            if (n == "VRCFuryHapticSocket" || n == "VRCFuryHapticPlug")
+                toDestroy.Add(c.gameObject);
+        }
+        var hornSps = root.Find("Horn SPS");
+        if (hornSps != null) toDestroy.Add(hornSps.gameObject);
+        var pcs = root.Find("Penetration Contact System");
+        if (pcs != null) toDestroy.Add(pcs.gameObject);
+        foreach (var go in toDestroy.OrderByDescending(g => RelPath(g.transform, root).Length))
+        {
+            if (go == null) continue;
+            Note("Stripped SPS object: " + RelPath(go.transform, root));
+            UnityEngine.Object.DestroyImmediate(go);
+        }
+        // Clean null entries left in PhysBone ignoreTransforms (e.g. PP ignoring frot socket).
+        foreach (var pb in avatar.GetComponentsInChildren<VRCPhysBoneBase>(true))
+        {
+            if (pb.ignoreTransforms != null && pb.ignoreTransforms.RemoveAll(t => t == null) > 0)
+                EditorUtility.SetDirty(pb);
+        }
     }
 
     // AAO only merges meshes whose anchor, root bone, bounds and renderer flags match. Give the whole
@@ -1114,11 +1294,11 @@ public static class AvatarAgentOptimize
             if (it.depth == 0 && (name.StartsWith("m_") || MergeExempt.Contains(name) || name.StartsWith("foldout"))) continue;
             switch (it.propertyType)
             {
-                case SerializedPropertyType.Float: parts.Add($"{it.propertyPath}={it.floatValue:R}"); break;
+                case SerializedPropertyType.Float: parts.Add($"{it.propertyPath}={it.floatValue:G6}"); break;
                 case SerializedPropertyType.Integer: case SerializedPropertyType.Enum: parts.Add($"{it.propertyPath}={it.longValue}"); break;
                 case SerializedPropertyType.Boolean: parts.Add($"{it.propertyPath}={it.boolValue}"); break;
                 case SerializedPropertyType.String: parts.Add($"{it.propertyPath}={it.stringValue}"); break;
-                case SerializedPropertyType.Vector3: parts.Add($"{it.propertyPath}={it.vector3Value.x:R},{it.vector3Value.y:R},{it.vector3Value.z:R}"); break;
+                case SerializedPropertyType.Vector3: parts.Add($"{it.propertyPath}={it.vector3Value.x:G6},{it.vector3Value.y:G6},{it.vector3Value.z:G6}"); break;
                 case SerializedPropertyType.AnimationCurve:
                     parts.Add($"{it.propertyPath}=" + string.Join(";", (it.animationCurveValue?.keys ?? new Keyframe[0]).Select(k => $"{k.time:R}:{k.value:R}:{k.inTangent:R}:{k.outTangent:R}")));
                     break;
@@ -1214,17 +1394,25 @@ public static class AvatarAgentOptimize
         {
             var manual = new HashSet<VRCPhysBoneBase>(avatar.GetComponentsInChildren(mergeType, true)
                 .SelectMany(c => (ICollection<VRCPhysBoneBase>)mergeType.GetProperty("PhysBones").GetValue(c)));
-            var candidates = avatar.GetComponentsInChildren<VRCPhysBoneBase>(true)
-                .Where(pb => pb.enabled && pb.gameObject.activeInHierarchy && !manual.Contains(pb)
+            var allPbs = avatar.GetComponentsInChildren<VRCPhysBoneBase>(true);
+            var pbRoots = allPbs.Select(p => (pb: p, root: p.rootTransform != null ? p.rootTransform : p.transform)).ToArray();
+            bool HasNestedPhysBone(VRCPhysBoneBase pb)
+            {
+                var r = pb.rootTransform != null ? pb.rootTransform : pb.transform;
+                return pbRoots.Any(o => o.pb != pb && (o.root.IsChildOf(r) || r.IsChildOf(o.root)));
+            }
+            var candidates = allPbs
+                .Where(pb => pb.enabled && pb.gameObject.activeSelf && !manual.Contains(pb)
+                    && !HasNestedPhysBone(pb)
                     && pb.GetComponents<VRCPhysBoneBase>().Length == 1
                     && (pb.ignoreTransforms == null || pb.ignoreTransforms.All(t => t == null))
-                    && string.IsNullOrEmpty(pb.parameter))  // isAnimated must merely match (it is in the settings key)
+                    && string.IsNullOrEmpty(pb.parameter))
                 .Select(pb =>
                 {
                     var r = pb.rootTransform != null ? pb.rootTransform : pb.transform;
                     var settings = SettingsKey(pb);
                     var colliders = string.Join(",", (pb.colliders ?? new List<VRCPhysBoneColliderBase>()).Where(c => c != null).Select(c => c.GetInstanceID()).OrderBy(x => x));
-                    return (pb, parent: r.parent, chain: r.GetComponentsInChildren<Transform>(true).Length, key: settings + "|" + colliders);
+                    return (pb, parent: r.parent, chain: r.GetComponentsInChildren<Transform>(true).Length, key: $"{pb.gameObject.activeInHierarchy}|{settings}|{colliders}");
                 })
                 .Where(x => x.parent != null && x.parent != root).ToList();
             foreach (var g in candidates.GroupBy(x => x.parent).OrderByDescending(g => g.Count()))
@@ -1239,16 +1427,33 @@ public static class AvatarAgentOptimize
                     (pb.rootTransform != null ? pb.rootTransform : pb.transform).parent == root ? "root is the avatar" : null,
                 }.Where(x => x != null)));
             var used = new HashSet<VRCPhysBoneBase>();
-            foreach (bool strict in new[] { true, false })
+            // Pass 1: same chain length; if still over limit, re-group by (parent, key) ignoring chain length so
+            // identical-settings sibling chains of different lengths (e.g. hat brim + hat ribbons) combine into one.
+            var pass1 = new List<PhysBoneMerge>();
+            int need1 = need;
+            var groups1 = candidates.GroupBy(x => (x.parent, x.key, x.chain)).Where(g => g.Count() >= 2).OrderByDescending(g => g.Count()).ToList();
+            foreach (var g in groups1)
             {
-                var groups = candidates.Where(x => !used.Contains(x.pb))
-                    .GroupBy(x => (x.parent, x.key, chain: strict ? x.chain : 0))
-                    .Where(g => g.Count() >= 2).OrderByDescending(g => g.Count()).ToList();
-                foreach (var g in groups)
+                if (need1 <= 0) break;
+                var members = g.Select(x => x.pb).ToList();
+                foreach (var pb in members) used.Add(pb);
+                need1 -= members.Count - 1;
+                pass1.Add(new PhysBoneMerge
+                {
+                    name = $"{g.Key.parent.name} {pass1.Count + 1}{AutoMergeSuffix}",
+                    parent = RelPath(g.Key.parent, root),
+                    sources = members.Select(pb => RelPath(pb.transform, root)).ToArray(),
+                });
+                Note($"Auto merge (same chain length): {members.Count} under {RelPath(g.Key.parent, root)}: {string.Join(", ", members.Select(pb => pb.name))}");
+            }
+            if (need1 <= 0) { merges.AddRange(pass1); need = need1; }
+            else
+            {
+                var groups2 = candidates.GroupBy(x => (x.parent, x.key)).Where(g => g.Count() >= 2).OrderByDescending(g => g.Count()).ToList();
+                foreach (var g in groups2)
                 {
                     if (need <= 0) break;
                     var members = g.Select(x => x.pb).ToList();
-                    foreach (var pb in members) used.Add(pb);
                     need -= members.Count - 1;
                     merges.Add(new PhysBoneMerge
                     {
@@ -1256,7 +1461,7 @@ public static class AvatarAgentOptimize
                         parent = RelPath(g.Key.parent, root),
                         sources = members.Select(pb => RelPath(pb.transform, root)).ToArray(),
                     });
-                    Note($"Auto merge ({(strict ? "same chain length" : "chain lengths differ")}): {members.Count} under {RelPath(g.Key.parent, root)}: {string.Join(", ", members.Select(pb => pb.name))}");
+                    Note($"Auto merge (combined chain lengths): {members.Count} under {RelPath(g.Key.parent, root)}: {string.Join(", ", members.Select(pb => pb.name))}");
                 }
             }
             if (need > 0) Note($"Still {need} PhysBones over the limit after merging every identical group; needs a decision (different settings).");
@@ -1283,6 +1488,10 @@ public static class AvatarAgentOptimize
             var sources = m.sources.Select(p => Find(root, p).GetComponents<VRCPhysBoneBase>().Single()).ToArray();
             var settings = sources.Select(SettingsKey).Distinct().ToArray();
             if (settings.Length != 1) throw new InvalidOperationException($"{m.name}: sources differ in more than endpoint position:\n" + string.Join("\n", settings));
+            // Snap 1-ULP float drift (e.g. 0.01 vs 0.009999999) on variant sources so AAO MergePhysBone's exact check passes.
+            for (int i = 1; i < sources.Length; i++)
+                if (sources[i].radius != sources[0].radius && Mathf.Abs(sources[i].radius - sources[0].radius) < 1e-5f)
+                { sources[i].radius = sources[0].radius; EditorUtility.SetDirty(sources[i]); }
             var go = new GameObject(m.name);
             go.transform.SetParent(parent, false);
             var comp = go.AddComponent(mergeType);
@@ -1299,14 +1508,28 @@ public static class AvatarAgentOptimize
 
     // ---------- stages: probe / stats ----------
 
-    static void Stats(Config cfg, string stage)
+    static GameObject Stats(Config cfg, string stage, bool keepCopy = false)
     {
         if (stage == "stats")
         {
-            var sourceScene = EditorSceneManager.OpenScene(cfg.source, OpenSceneMode.Single);
-            var sourceCopy = BuildCopy(FindAvatar(sourceScene), null);
-            try { WriteReport(cfg, "stats-source", Measure(sourceCopy, "stats-source", cfg.source)); }
-            finally { UnityEngine.Object.DestroyImmediate(sourceCopy); }
+            var dstSource = Path.Combine(cfg.reportDir, "stats-source.json");
+            if (!string.IsNullOrEmpty(cfg.sourceStatsCache) && File.Exists(cfg.sourceStatsCache))
+            {
+                File.Copy(cfg.sourceStatsCache, dstSource, true);
+                Log("Reused cached stats-source.json from " + cfg.sourceStatsCache);
+            }
+            else
+            {
+                var sourceScene = EditorSceneManager.OpenScene(cfg.source, OpenSceneMode.Single);
+                var sourceCopy = BuildCopy(FindAvatar(sourceScene), null);
+                try { WriteReport(cfg, "stats-source", Measure(sourceCopy, "stats-source", cfg.source)); }
+                finally { UnityEngine.Object.DestroyImmediate(sourceCopy); }
+                if (!string.IsNullOrEmpty(cfg.sourceStatsCache))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(cfg.sourceStatsCache));
+                    File.Copy(dstSource, cfg.sourceStatsCache, true);
+                }
+            }
         }
         var scene = OpenVariant(cfg);
         var avatar = FindAvatar(scene);
@@ -1319,6 +1542,7 @@ public static class AvatarAgentOptimize
         Action<GameObject> prepare = stage == "probe" ? (copy => { NoAutoMerge(copy); NoDecimation(copy); }) : (Action<GameObject>)null;
         if (stage == "breakdown") prepare = NoAutoMerge;
         var copy = BuildCopy(avatar, prepare);
+        bool handedOff = false;
         try
         {
             var report = Measure(copy, stage, cfg.variant);
@@ -1332,8 +1556,10 @@ public static class AvatarAgentOptimize
             if (stage == "breakdown") report.notes = notes.Concat(new[] { "Breakdown: AAO automatic mesh merging disabled on the copy only; decimation and manual cuts retained. Renderer counts/rating are diagnostic, not upload counts." }).ToArray();
             WriteReport(cfg, stage, report);
             Log($"{stage}: {report.polyCount} triangles, {report.skinnedMeshCount} skinned meshes, {report.materialCount} materials, {report.physBoneComponents} PhysBones, overall {report.overall}");
+            if (keepCopy) { handedOff = true; return copy; }
+            return null;
         }
-        finally { UnityEngine.Object.DestroyImmediate(copy); }
+        finally { if (!handedOff) UnityEngine.Object.DestroyImmediate(copy); }
     }
 
     static StatsReport Measure(GameObject avatar, string stage, string scene)
@@ -1412,10 +1638,14 @@ public static class AvatarAgentOptimize
     {
         var scene = OpenVariant(cfg);
         var avatar = FindAvatar(scene);
-        var type = FindType(MeshiaCascadeType);
-        var comp = avatar.GetComponentsInChildren(type, true).Single();
+        var found = avatar.GetComponentsInChildren<Component>(true)
+            .Where(c => IsMeshiaType(c) && c.GetType().GetField("Entries") != null).ToArray();
+        if (found.Length == 0) throw new InvalidOperationException("No cascading mesh simplifier found on avatar");
+        var comp = found.Single();
+        var type = comp.GetType();
         var list = (IList)type.GetField("Entries").GetValue(comp);
-        var entryType = FindType(MeshiaEntryType);
+        var entryType = list.Count > 0 ? list[0].GetType() : type.GetField("Entries").FieldType.GetGenericArguments().FirstOrDefault();
+        if (entryType == null) throw new InvalidOperationException("Could not determine simplifier entry type");
         var seen = new HashSet<string>();
         foreach (var target in cfg.decimationTargets)
         {
@@ -1423,16 +1653,198 @@ public static class AvatarAgentOptimize
                 throw new ArgumentException("Invalid/duplicate decimation target: " + target.renderer);
             var renderer = Find(avatar.transform, target.renderer).GetComponent<Renderer>();
             int source = Triangles(MeshOf(renderer));
-            if (target.triangles > source) throw new ArgumentException("Target exceeds source: " + target.renderer);
+            if (target.triangles > source) throw new InvalidOperationException("Target exceeds source: " + target.renderer);
             var entry = list.Cast<object>().Single(e =>
                 ((nadena.dev.modular_avatar.core.AvatarObjectReference)entryType.GetField("RendererObjectReference").GetValue(e)).Get(avatar.transform) == renderer.gameObject);
             entryType.GetField("TargetTriangleCount").SetValue(entry, target.triangles);
             entryType.GetField("Enabled").SetValue(entry, target.triangles < source);
-            entryType.GetField("Fixed").SetValue(entry, target.triangles >= source);
+            entryType.GetField("Fixed").SetValue(entry, true);
             Note($"Explicit Meshia target {target.renderer}: {target.triangles}/{source}");
         }
         EditorUtility.SetDirty(comp);
         if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
+    }
+
+    static void ApplyInflates(Config cfg, GameObject avatar)
+    {
+        if (cfg.inflateMeshes == null || cfg.inflateMeshes.Length == 0) return;
+        // Always read original un-inflated meshes from the source scene so reruns never double-inflate.
+        var srcMeshes = new Dictionary<string, Mesh>();
+        var srcScene = EditorSceneManager.OpenScene(cfg.source, OpenSceneMode.Additive);
+        try
+        {
+            var srcAvatar = FindAvatar(srcScene);
+            foreach (var spec in cfg.inflateMeshes)
+            {
+                if (spec == null || string.IsNullOrEmpty(spec.renderer)) continue;
+                var r = Find(srcAvatar.transform, spec.renderer).GetComponent<Renderer>();
+                var m = MeshOf(r) ?? throw new InvalidOperationException("No mesh on source " + spec.renderer);
+                srcMeshes[spec.renderer] = m;
+            }
+        }
+        finally { EditorSceneManager.CloseScene(srcScene, true); }
+
+        Directory.CreateDirectory(cfg.assetDir);
+        foreach (var spec in cfg.inflateMeshes)
+        {
+            if (spec == null || string.IsNullOrEmpty(spec.renderer)) continue;
+            var r = Find(avatar.transform, spec.renderer).GetComponent<Renderer>();
+            var orig = srcMeshes[spec.renderer];
+            if (Mathf.Abs(spec.mm) < 1e-6f)
+            {
+                if (r is SkinnedMeshRenderer smr0) smr0.sharedMesh = orig;
+                else if (r.GetComponent<MeshFilter>() is MeshFilter mf0) mf0.sharedMesh = orig;
+                EditorUtility.SetDirty(r);
+                Note($"Inflate reset to original mesh on {spec.renderer}");
+                continue;
+            }
+            var mesh = UnityEngine.Object.Instantiate(orig);
+            mesh.name = orig.name + $"_inflated_{spec.mm:0.##}mm";
+            var verts = mesh.vertices;
+            var norms = mesh.normals;
+            if (norms == null || norms.Length != verts.Length) { mesh.RecalculateNormals(); norms = mesh.normals; }
+            // Weld by quantized position so UV seams move identically and never crack open.
+            var sumN = new Dictionary<Vector3Int, Vector3>(verts.Length);
+            var keys = new Vector3Int[verts.Length];
+            for (int i = 0; i < verts.Length; i++)
+            {
+                var k = Vector3Int.RoundToInt(verts[i] * 1e5f);
+                keys[i] = k;
+                sumN[k] = sumN.TryGetValue(k, out var acc) ? acc + norms[i] : norms[i];
+            }
+            float dist = spec.mm * 0.001f;
+            for (int i = 0; i < verts.Length; i++)
+            {
+                var n = sumN[keys[i]];
+                if (n.sqrMagnitude > 1e-12f) verts[i] += n.normalized * dist;
+            }
+            mesh.vertices = verts;
+            mesh.RecalculateBounds();
+            string assetPath = cfg.assetDir + "/Inflated-" + SafeName(spec.renderer) + ".asset";
+            if (AssetDatabase.LoadAssetAtPath<Mesh>(assetPath) != null) AssetDatabase.DeleteAsset(assetPath);
+            AssetDatabase.CreateAsset(mesh, assetPath);
+            AssetDatabase.SaveAssets();
+            var saved = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath);
+            if (r is SkinnedMeshRenderer smr) smr.sharedMesh = saved;
+            else if (r.GetComponent<MeshFilter>() is MeshFilter mf) mf.sharedMesh = saved;
+            EditorUtility.SetDirty(r);
+            Note($"Inflated {spec.renderer} by {spec.mm:0.##} mm along welded smooth normals ({verts.Length} verts -> {assetPath})");
+        }
+    }
+
+    public static void CleanClones(string scenePath)
+    {
+        var scene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
+        var avatars = scene.GetRootGameObjects().Where(g => g.GetComponent<VRCAvatarDescriptor>() != null).ToArray();
+        int removed = 0;
+        if (avatars.Length > 1)
+        {
+            foreach (var g in avatars)
+            {
+                bool hasTao = g.GetComponents<Component>().Any(c => c != null && IsType(c, TraceAndOptimizeType));
+                if (!hasTao)
+                {
+                    UnityEngine.Object.DestroyImmediate(g);
+                    removed++;
+                }
+            }
+        }
+        if (removed > 0)
+        {
+            EditorSceneManager.MarkSceneDirty(scene);
+            if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed: " + scenePath);
+        }
+        Log($"CleanClones({scenePath}): avatars={avatars.Length}, removed={removed}");
+    }
+
+    static void RestoreBakedMeshes(Config cfg, GameObject avatar)
+    {
+        var bakedDir = cfg.assetDir + "/BakedMeshes/";
+        var toRestore = avatar.GetComponentsInChildren<Renderer>(true)
+            .Where(r => MeshOf(r) != null && AssetDatabase.GetAssetPath(MeshOf(r)).StartsWith(bakedDir))
+            .Select(r => (r, path: RelPath(r.transform, avatar.transform))).ToArray();
+        if (toRestore.Length == 0) return;
+        var srcScene = EditorSceneManager.OpenScene(cfg.source, OpenSceneMode.Additive);
+        try
+        {
+            var srcAvatar = FindAvatar(srcScene);
+            foreach (var (r, path) in toRestore)
+            {
+                var sr = Find(srcAvatar.transform, path).GetComponent<Renderer>();
+                var orig = MeshOf(sr);
+                if (r is SkinnedMeshRenderer smr) smr.sharedMesh = orig;
+                else if (r.GetComponent<MeshFilter>() is MeshFilter mf) mf.sharedMesh = orig;
+                EditorUtility.SetDirty(r);
+            }
+            Note($"Restored {toRestore.Length} previously baked meshes from {cfg.source}");
+        }
+        finally { EditorSceneManager.CloseScene(srcScene, true); }
+    }
+
+    static void BakeMeshes(Config cfg)
+    {
+        var scene = OpenVariant(cfg);
+        var avatar = FindAvatar(scene);
+        var root = avatar.transform;
+        var simplifiers = avatar.GetComponentsInChildren<Component>(true).Where(IsMeshiaType).OfType<Behaviour>().ToArray();
+        if (simplifiers.Length == 0) throw new InvalidOperationException("No mesh simplifier component on variant");
+        foreach (var s in simplifiers) s.enabled = true;
+
+        // Build a clone with ONLY the mesh simplifier + MA toggles/ShapeChangers (no AAO/d4rk/VRCFury/animators)
+        // so all blendshapes stay 100% intact and build time is minimal.
+        Action<GameObject> prep = clone =>
+        {
+            PrepareFastRender(clone);
+            foreach (var c in clone.GetComponentsInChildren<Component>(true).ToArray())
+            {
+                if (c == null) continue;
+                var fn = c.GetType().FullName ?? "";
+                if (fn == TraceAndOptimizeType || fn.Contains("d4rkAvatarOptimizer") || fn.Contains("Anatawa12.AvatarOptimizer"))
+                    UnityEngine.Object.DestroyImmediate(c);
+            }
+        };
+
+        var copy = BuildCopy(avatar, prep);
+        try
+        {
+            string bakedDir = cfg.assetDir + "/BakedMeshes";
+            Directory.CreateDirectory(bakedDir);
+            int bakedCount = 0;
+            foreach (var srcR in copy.GetComponentsInChildren<Renderer>(true))
+            {
+                if (!(srcR is SkinnedMeshRenderer || srcR is MeshRenderer)) continue;
+                var builtMesh = MeshOf(srcR);
+                if (builtMesh == null) continue;
+                string rel = SourcePath(RelPath(srcR.transform, copy.transform));
+                var dstT = root.Find(rel);
+                if (dstT == null) continue;
+                var dstR = dstT.GetComponent<Renderer>();
+                var origMesh = MeshOf(dstR);
+                if (dstR == null || origMesh == null) continue;
+                // Only bake meshes that the simplifier actually modified (different instance)
+                if (builtMesh == origMesh) continue;
+
+                var cloneMesh = UnityEngine.Object.Instantiate(builtMesh);
+                cloneMesh.name = origMesh.name + "_baked";
+                string assetPath = bakedDir + "/" + SafeName(rel) + ".asset";
+                if (AssetDatabase.LoadAssetAtPath<Mesh>(assetPath) != null) AssetDatabase.DeleteAsset(assetPath);
+                AssetDatabase.CreateAsset(cloneMesh, assetPath);
+                var saved = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath);
+                if (dstR is SkinnedMeshRenderer smr) smr.sharedMesh = saved;
+                else if (dstR.GetComponent<MeshFilter>() is MeshFilter mf) mf.sharedMesh = saved;
+                EditorUtility.SetDirty(dstR);
+                bakedCount++;
+            }
+            AssetDatabase.SaveAssets();
+            UnityEngine.Object.DestroyImmediate(copy);
+            copy = null;
+            foreach (var s in simplifiers) UnityEngine.Object.DestroyImmediate(s);
+            EditorSceneManager.MarkSceneDirty(scene);
+            if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
+            Note($"Baked {bakedCount} simplified meshes to {bakedDir} and removed runtime simplifier on {cfg.variant}");
+            WriteReport(cfg, "bake-meshes", new SimpleReport { stage = "bake-meshes", scene = cfg.variant, notes = notes.ToArray() });
+        }
+        finally { if (copy != null) UnityEngine.Object.DestroyImmediate(copy); }
     }
 
     static void Decimate(Config cfg)
@@ -1442,9 +1854,13 @@ public static class AvatarAgentOptimize
         var probe = JsonUtility.FromJson<StatsReport>(File.ReadAllText(probePath));
         var scene = OpenVariant(cfg);
         var avatar = FindAvatar(scene); var root = avatar.transform;
-        var cascadeType = FindType(MeshiaCascadeType); var entryType = FindType(MeshiaEntryType);
-
-        foreach (var old in avatar.GetComponentsInChildren(cascadeType, true)) { Note("Replacing existing Meshia cascading simplifier on " + old.name); UnityEngine.Object.DestroyImmediate(old); }
+        RestoreBakedMeshes(cfg, avatar);
+        ApplyInflates(cfg, avatar);
+        foreach (var old in avatar.GetComponentsInChildren<Component>(true).Where(IsMeshiaType).ToArray())
+        {
+            Note($"Replacing existing {old.GetType().FullName} on {old.name}");
+            UnityEngine.Object.DestroyImmediate(old);
+        }
 
         var keepFull = new HashSet<string>(cfg.keepFull);
         // The face (visemes, eyelids) keeps full resolution: its many blendshapes deform badly when decimated.
@@ -1456,6 +1872,23 @@ public static class AvatarAgentOptimize
             if (smr.sharedMesh != null && AssetDatabase.GetAssetPath(smr.sharedMesh).StartsWith("Assets/VRUnityGenerated/BaseMeshes/")
                 && keepFull.Add(RelPath(smr.transform, root)))
                 Note("Keeping prebuilt base mesh undecimated: " + RelPath(smr.transform, root));
+
+        string engine = string.IsNullOrEmpty(cfg.decimator) ? "stock" : cfg.decimator;
+        if (!string.Equals(engine, "stock", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!registeredDecimators.TryGetValue(engine, out var plugin))
+            {
+                var avail = string.Join(", ", new[] { "stock" }.Concat(registeredDecimators.Keys.OrderBy(k => k)));
+                throw new InvalidOperationException($"Decimator '{engine}' is not registered (installed plugins: {avail}).");
+            }
+            var pluginReport = plugin.ApplyDecimate(cfg, scene, avatar, root, probe, keepFull, Note);
+            if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
+            pluginReport.notes = notes.ToArray();
+            WriteReport(cfg, "decimate", pluginReport);
+            return;
+        }
+
+        var cascadeType = FindType(MeshiaCascadeType); var entryType = FindType(MeshiaEntryType);
         var entries = new List<DecimateEntry>();
         foreach (var r in probe.renderers)
         {
@@ -1588,7 +2021,27 @@ public static class AvatarAgentOptimize
         WriteReport(cfg, "hands", new SimpleReport { stage = "hands", scene = cfg.source, notes = notes.ToArray() });
     }
 
-    static void Render(Config cfg)
+    static void PrepareFastRender(GameObject clone)
+    {
+        // Strip heavy playable-layer AnimatorControllers on the temporary render clone only,
+        // skipping Clone animators (~42s) and animator-heavy GC (~35s) while keeping MA toggles,
+        // ShapeChangers, BlendshapeSync, mesh simplifiers, and AAO intact.
+        var desc = clone.GetComponent<VRCAvatarDescriptor>();
+        if (desc != null)
+        {
+            for (int i = 0; i < desc.baseAnimationLayers.Length; i++) desc.baseAnimationLayers[i].animatorController = null;
+            for (int i = 0; i < desc.specialAnimationLayers.Length; i++) desc.specialAnimationLayers[i].animatorController = null;
+        }
+        foreach (var c in clone.GetComponentsInChildren<Component>(true).ToArray())
+        {
+            if (c == null) continue;
+            var fn = c.GetType().FullName ?? "";
+            if (fn.Contains("ModularAvatarMergeAnimator") || fn.Contains("VRCFury"))
+                UnityEngine.Object.DestroyImmediate(c);
+        }
+    }
+
+    static void Render(Config cfg, GameObject prebuiltVariant = null)
     {
         var shader = Shader.Find("Hidden/VRUnity/FaceCheck") ?? throw new InvalidOperationException("FaceCheck shader missing");
         foreach (var m in ShaderUtil.GetShaderMessages(shader)) Log($"FaceCheck shader message: {m.severity} {m.message} (line {m.line}, {m.platform})");
@@ -1601,23 +2054,67 @@ public static class AvatarAgentOptimize
         var frames = new Dictionary<string, Frame>();
         var views = new List<string>();
 
-        foreach (var (label, scenePath) in new[] { ("source", cfg.source), ("variant", cfg.variant) })
+        var targets = cfg.renderSkipSource
+            ? new[] { ("variant", cfg.variant) }
+            : new[] { ("source", cfg.source), ("variant", cfg.variant) };
+
+        foreach (var (label, scenePath) in targets)
         {
-            var scene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
-            var avatar = FindAvatar(scene);
-            if (cfg.renderPoses.Length > 0)
-                RenderSet(cfg, avatar, label, null, frames, flag, normal, outDir, views, cfg.renderPoses, true);
-            if (cfg.renderFocus.Length > 0 && cfg.focusPoses.Length > 0)
-                RenderSet(cfg, avatar, label + "-focus", null, frames, flag, normal, outDir, views, cfg.focusPoses, true,
-                    focuses: cfg.renderFocus.Select(bone => (HumanBodyBones)Enum.Parse(typeof(HumanBodyBones), bone)).ToArray());
-            if (cfg.renderNoOutline)
-                RenderSet(cfg, avatar, label + "-nooutline", null, frames, flag, normal, outDir, views, cfg.focusPoses, false,
-                    noOutline: true, focuses: cfg.renderFocus.Where(b => b.EndsWith("Hand"))
-                        .Select(bone => (HumanBodyBones)Enum.Parse(typeof(HumanBodyBones), bone)).ToArray());
+            GameObject built = (label == "variant" && prebuiltVariant != null) ? prebuiltVariant : null;
+            bool ownsBuilt = false;
+            GameObject avatar = null;
+            if (built == null)
+            {
+                var scene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
+                avatar = FindAvatar(scene);
+                Action<GameObject> prep = clone =>
+                {
+                    if (cfg.renderNoDecimation) NoDecimation(clone);
+                    if (cfg.renderFast) PrepareFastRender(clone);
+                };
+                built = BuildCopy(avatar, prep);
+                ownsBuilt = true;
+            }
+            else
+            {
+                Log("Reusing already-built variant copy from stats stage for render (0s NDMF build)");
+            }
+            try
+            {
+                if (cfg.renderHidePaths != null && cfg.renderHidePaths.Length > 0)
+                    foreach (var h in cfg.renderHidePaths)
+                        foreach (var t in built.GetComponentsInChildren<Transform>(true).Where(x => x != built.transform && (SourcePath(RelPath(x, built.transform)) == h || x.name == h)))
+                            t.gameObject.SetActive(false);
+                if (cfg.renderZeroBlendshapes != null && cfg.renderZeroBlendshapes.Length > 0)
+                    foreach (var smr in built.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                    {
+                        if (smr.sharedMesh == null) continue;
+                        foreach (var bs in cfg.renderZeroBlendshapes)
+                        {
+                            int idx = smr.sharedMesh.GetBlendShapeIndex(bs);
+                            if (idx >= 0) smr.SetBlendShapeWeight(idx, 0f);
+                        }
+                    }
+
+                if (cfg.renderPoses.Length > 0)
+                    RenderSet(cfg, avatar, label, null, frames, flag, normal, outDir, views, cfg.renderPoses, true, existingCopy: built);
+                if (cfg.renderFocus.Length > 0 && cfg.focusPoses.Length > 0)
+                    RenderSet(cfg, avatar, label + "-focus", null, frames, flag, normal, outDir, views, cfg.focusPoses, true,
+                        focuses: cfg.renderFocus.Select(bone => (HumanBodyBones)Enum.Parse(typeof(HumanBodyBones), bone)).ToArray(), existingCopy: built);
+                if (cfg.renderNoOutline)
+                    RenderSet(cfg, avatar, label + "-nooutline", null, frames, flag, normal, outDir, views, cfg.focusPoses, false,
+                        noOutline: true, focuses: cfg.renderFocus.Where(b => b.EndsWith("Hand"))
+                            .Select(bone => (HumanBodyBones)Enum.Parse(typeof(HumanBodyBones), bone)).ToArray(), existingCopy: built);
+            }
+            finally { if (ownsBuilt) UnityEngine.Object.DestroyImmediate(built); }
+
             if (label == "variant" && cfg.fixedOn.Length > 0 && cfg.renderUncovered)
+            {
+                if (avatar == null) avatar = FindAvatar(EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single));
                 // The cut body with the fixed-on clothing hidden: shows exactly what was removed.
                 RenderSet(cfg, avatar, "variant-uncovered", copy => NoAutoMerge(copy), frames, flag, normal, outDir, views, new[] { "rest", "armsUp" }, false,
                     cfg.fixedOn.Select(f => f.target).ToArray());
+            }
         }
         WriteReport(cfg, "render", new RenderReport { views = views.ToArray(), notes = notes.ToArray() });
     }
@@ -1632,9 +2129,10 @@ public static class AvatarAgentOptimize
 
     static void RenderSet(Config cfg, GameObject avatar, string label, Action<GameObject> prepare, Dictionary<string, Frame> frames,
         Material flag, Material normal, string outDir, List<string> views, string[] poseNames, bool allModes, string[] hide = null,
-        HumanBodyBones? focus = null, bool noOutline = false, HumanBodyBones[] focuses = null)
+        HumanBodyBones? focus = null, bool noOutline = false, HumanBodyBones[] focuses = null, GameObject existingCopy = null)
     {
-        var copy = BuildCopy(avatar, clone => { if (cfg.renderNoDecimation) NoDecimation(clone); prepare?.Invoke(clone); });
+        bool ownsCopy = existingCopy == null;
+        var copy = existingCopy ?? BuildCopy(avatar, clone => { if (cfg.renderNoDecimation) NoDecimation(clone); prepare?.Invoke(clone); });
         if (cfg.renderAuditBody)
         {
             var body = copy.GetComponentsInChildren<SkinnedMeshRenderer>(true)
@@ -1737,8 +2235,19 @@ public static class AvatarAgentOptimize
                 }
             }
             }
+            for (int i = 0; i < renderers.Length; i++) renderers[i].sharedMaterials = original[i];
+            poser.Restore();
             Note($"Rendered {label}: {targets.Length} frames x {poseNames.Length} poses x {Views.Length} views x {modes.Length} modes");
         }
-        finally { utility.Cleanup(); UnityEngine.Object.DestroyImmediate(copy); }
+        finally
+        {
+            if (!ownsCopy && copy != null)
+            {
+                copy.transform.SetParent(null, false);
+                SceneManager.MoveGameObjectToScene(copy, SceneManager.GetActiveScene());
+            }
+            utility.Cleanup();
+            if (ownsCopy && copy != null) UnityEngine.Object.DestroyImmediate(copy);
+        }
     }
 }

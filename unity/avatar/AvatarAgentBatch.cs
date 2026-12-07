@@ -45,6 +45,19 @@ public static class AvatarAgentBatch
         try
         {
             string scenePath = Arg("-avatarScene") ?? throw new ArgumentException("pass -avatarScene");
+            UploadScene(scenePath);
+        }
+        catch (Exception e) { Fail(e); }
+    }
+
+    public static void UploadScene(string scenePath) =>
+        UploadSceneAsync(scenePath, Environment.GetEnvironmentVariable("VRUNITY_UPLOAD_DRY") == "1", (ok, _) => EditorApplication.Exit(ok ? 0 : 1));
+
+    public static void UploadSceneAsync(string scenePath, bool dryRun, Action<bool, string> onDone)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(scenePath)) throw new ArgumentException("pass -avatarScene");
             var scene = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
             var descriptors = scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<VRCAvatarDescriptor>(true)).ToArray();
             if (descriptors.Length != 1) throw new InvalidOperationException($"{scenePath} has {descriptors.Length} avatars; expected one");
@@ -69,9 +82,14 @@ public static class AvatarAgentBatch
             // The panel's size-limit checks use SDK-internal helpers; VRChat's server enforces them too.
             Log($"built {built} ({new FileInfo(built).Length / 1048576f:F1} MB)");
 
-            UploadBundle(id, built);
+            UploadBundle(id, built, dryRun, onDone);
         }
-        catch (Exception e) { Fail(e); }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            Log("upload FAILED: " + e.Message);
+            onDone(false, e.Message);
+        }
     }
 
     static string built, error;
@@ -93,16 +111,16 @@ public static class AvatarAgentBatch
         method.Invoke(null, new object[] { Delegate.CreateDelegate(type, target) });
     }
 
-    static async void UploadBundle(string id, string bundle)
+    static async void UploadBundle(string id, string bundle, bool dryRun, Action<bool, string> onDone)
     {
         try
         {
             var existing = await VRCApi.GetAvatar(id, true);
             Log("logged in; uploading as an update of '" + existing.Name + "'");
-            if (Environment.GetEnvironmentVariable("VRUNITY_UPLOAD_DRY") == "1")
+            if (dryRun)
             {
                 Log("dry run: built and found the avatar; nothing uploaded");
-                EditorApplication.Exit(0);
+                onDone(true, null);
                 return;
             }
             int shown = -1;
@@ -114,8 +132,13 @@ public static class AvatarAgentBatch
                 Log($"{status} {progress * 100f:F0}%");
             });
             Log("uploaded '" + existing.Name + "'");
-            EditorApplication.Exit(0);
+            onDone(true, null);
         }
-        catch (Exception e) { Fail(e); }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            Log("upload FAILED: " + e.Message);
+            onDone(false, e.Message);
+        }
     }
 }
