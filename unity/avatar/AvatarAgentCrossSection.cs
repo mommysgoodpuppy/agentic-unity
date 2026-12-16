@@ -22,9 +22,9 @@ using VRC.SDK3.Avatars.Components;
 [InitializeOnLoad]
 public static class AvatarAgentCrossSection
 {
-    [Serializable] public class Sample { public string label,path; public Color color; public Vector3[] vertices; public int[] triangles; }
+    [Serializable] public class Sample { public string label,path; public Color color; public bool compare; public Vector3[] vertices; public int[] triangles; }
     [Serializable] public class Segment { public Vector2 a,b; }
-    [Serializable] public class Layer { public string label; public Color color; public Segment[] segments; }
+    [Serializable] public class Layer { public string label; public Color color; public bool compare; public Segment[] segments; }
     [Serializable] public class Section { public string label; public int axis; public float offset; public Layer[] layers; }
     [Serializable] public class Snapshot { public Vector3 headOrigin; public Sample[] meshes; public Section[] sections; }
     [Serializable] class Request { public string command,label; public int axis; public float planeOffset; public bool clip; public string anchor; public string[] renderers; }
@@ -77,30 +77,42 @@ public static class AvatarAgentCrossSection
         EditorApplication.Exit(code);
     }
     static readonly Color[] Palette={new Color(.2f,.85f,1),new Color(1,.25f,.65f),new Color(1,.8f,.2f),new Color(.45f,.95f,.45f),new Color(1,.45f,.1f),new Color(.7f,.55f,1),new Color(1,1,1),new Color(.6f,.75f,.3f)};
-    public static Snapshot Capture(GameObject avatar,string[] renderers=null,string anchor=null)
+    public static readonly Color AvatarColor=new Color(.2f,.85f,1),CompareColor=new Color(1,.55f,.1f);
+    // compare: optional second object (e.g. an unfitted outfit). It is sliced in compareHome (a world frame, normally
+    // its position/rotation when chosen), so the same root-relative plane cuts both wherever they stand, and moving
+    // the compare object afterwards shows up as an offset. One colour per target unless colourPerMesh.
+    // Objects without a humanoid Animator use their renderer bounds centre as the origin.
+    public static Snapshot Capture(GameObject avatar,string[] renderers=null,string anchor=null,GameObject compare=null,bool colourPerMesh=false,Matrix4x4? compareHome=null)
     {
         var boneName=string.IsNullOrEmpty(anchor)?HumanBodyBones.Head:(HumanBodyBones)Enum.Parse(typeof(HumanBodyBones),anchor);
-        var bone=avatar.GetComponent<Animator>().GetBoneTransform(boneName);
-        if(!bone)throw new Exception("Avatar has no humanoid "+boneName);
-        var origin=avatar.transform.InverseTransformPoint(bone.position);
+        var animator=avatar.GetComponent<Animator>();
+        var bone=animator&&animator.isHuman?animator.GetBoneTransform(boneName):null;
+        if(!bone&&!string.IsNullOrEmpty(anchor))throw new Exception("Avatar has no humanoid "+boneName);
+        Vector3 origin;
+        if(bone)origin=avatar.transform.InverseTransformPoint(bone.position);
+        else{var rs=avatar.GetComponentsInChildren<Renderer>();if(rs.Length==0)throw new Exception("No renderers under "+avatar.name);var b=rs[0].bounds;foreach(var r in rs)b.Encapsulate(r.bounds);origin=avatar.transform.InverseTransformPoint(b.center);}
         var wanted=renderers?.Select(r=>r.Trim()).Where(r=>r.Length>0).ToArray();
         if(wanted?.Length==0)wanted=null;
         var samples=new List<Sample>();
-        foreach(var renderer in avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+        void Add(GameObject root,bool isCompare)
         {
-            if(!renderer.enabled||!renderer.gameObject.activeInHierarchy||renderer.sharedMesh==null)continue;
-            string path=AnimationUtility.CalculateTransformPath(renderer.transform,avatar.transform);
-            if(wanted!=null&&!wanted.Contains(renderer.name)&&!wanted.Contains(path))continue;
-            var inverse=avatar.transform.worldToLocalMatrix;
-            samples.Add(new Sample{label=renderer.name,path=path,color=Palette[samples.Count%Palette.Length],vertices=AvatarMeshGeometry.WorldVertices(renderer).Select(v=>inverse.MultiplyPoint3x4(v)-origin).ToArray(),triangles=renderer.sharedMesh.triangles});
+            var inverse=isCompare?(compareHome??Matrix4x4.TRS(root.transform.position,root.transform.rotation,Vector3.one)).inverse:avatar.transform.worldToLocalMatrix;
+            foreach(var renderer in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                if(!renderer.enabled||!renderer.gameObject.activeInHierarchy||renderer.sharedMesh==null)continue;
+                string path=AnimationUtility.CalculateTransformPath(renderer.transform,root.transform);
+                if(!isCompare&&wanted!=null&&!wanted.Contains(renderer.name)&&!wanted.Any(w=>path==w||path.StartsWith(w+"/")))continue;
+                samples.Add(new Sample{label=(isCompare?"[compare] ":"")+renderer.name,path=path,compare=isCompare,color=colourPerMesh?Palette[samples.Count%Palette.Length]:isCompare?CompareColor:AvatarColor,vertices=AvatarMeshGeometry.WorldVertices(renderer).Select(v=>inverse.MultiplyPoint3x4(v)-origin).ToArray(),triangles=renderer.sharedMesh.triangles});
+            }
         }
+        Add(avatar,false);if(compare&&compare!=avatar)Add(compare,true);
         if(samples.Count==0)throw new Exception(wanted==null?"No active skinned meshes":"No active skinned mesh matches: "+string.Join(", ",wanted));
         var specs=new[]{(0,0f),(0,-.04f),(0,.04f),(2,0f),(2,-.05f),(2,.05f),(1,.05f),(1,.10f),(1,.15f)};
         return new Snapshot{headOrigin=origin,meshes=samples.ToArray(),sections=specs.Select(s=>MakeSection(samples.ToArray(),s.Item1,s.Item2)).ToArray()};
     }
     public static Section MakeSection(Sample[] samples,int axis,float offset)
     {
-        return new Section{label="XYZ"[axis]+"="+offset.ToString("F3"),axis=axis,offset=offset,layers=samples.Select(m=>new Layer{label=m.label,color=m.color,segments=Slice(m,axis,offset).ToArray()}).ToArray()};
+        return new Section{label="XYZ"[axis]+"="+offset.ToString("F3"),axis=axis,offset=offset,layers=samples.Select(m=>new Layer{label=m.label,color=m.color,compare=m.compare,segments=Slice(m,axis,offset).ToArray()}).ToArray()};
     }
     public static Vector2 Project(Vector3 point,int axis) => axis==0?new Vector2(point.z,point.y):axis==1?new Vector2(point.x,point.z):new Vector2(point.x,point.y);
     public static IEnumerable<Segment> Slice(Sample sample,int axis,float offset)
@@ -130,10 +142,30 @@ public class AvatarCrossSectionWindow:EditorWindow
     GameObject avatar;
     AvatarAgentCrossSection.Snapshot snapshot;
     AvatarAgentCrossSection.Section section;
+    GameObject compare;
+    float zoom=1;Vector2 pan;
+    bool showLegend,colourPerMesh;Vector2 legendScroll;Vector3 homePos;Quaternion homeRot=Quaternion.identity;
+    void ResetHome(){if(compare){homePos=compare.transform.position;homeRot=compare.transform.rotation;}}
     int axis;float offset;bool sceneOverlay=true,clipScene;string renderers="";
     double nextRefresh;string lastRefreshError;
     [MenuItem("Tools/Avatar Agent/Cross Section")]
     public static void Open(){var win=GetWindow<AvatarCrossSectionWindow>("Mesh Cross Section");win.minSize=new Vector2(500,560);win.avatar=AvatarAgentCrossSection.Avatar();win.Refresh();win.Show();}
+    public static void OpenWith(GameObject avatar,GameObject compare,string renderers=""){var win=GetWindow<AvatarCrossSectionWindow>("Mesh Cross Section");win.minSize=new Vector2(500,560);win.avatar=avatar;win.compare=compare;win.ResetHome();win.renderers=renderers??"";win.Refresh();win.Show();}
+    // Clip planes: plane 1 for the avatar; fragments past the split plane (towards the compare object) use plane 2,
+    // the same root-relative plane in the compare object's frame. No compare / overlaid: split disabled.
+    public static void SetPlanes(GameObject avatar,GameObject compare,Vector3 homePos,Quaternion homeRot,Vector3 centre,Vector3 localNormal)
+    {
+        Vector4 Plane(Vector3 pos,Quaternion rot){var n=rot*localNormal;var w=pos+rot*centre;return new Vector4(-n.x,-n.y,-n.z,Vector3.Dot(n,w));}
+        Shader.SetGlobalVector("_VRUnitySectionPlane",Plane(avatar.transform.position,avatar.transform.rotation));
+        var split=new Vector4(0,0,0,-1);
+        if(compare&&(homePos-avatar.transform.position).sqrMagnitude>1e-6f)
+        {
+            Shader.SetGlobalVector("_VRUnitySectionPlane2",Plane(homePos,homeRot));
+            var d=(homePos-avatar.transform.position).normalized;var mid=(homePos+avatar.transform.position)/2;
+            split=new Vector4(d.x,d.y,d.z,-Vector3.Dot(d,mid));
+        }
+        Shader.SetGlobalVector("_VRUnitySectionSplit",split);
+    }
     static void SetClipShader(Shader shader,string tag){foreach(SceneView view in SceneView.sceneViews)view.SetSceneViewShaderReplace(shader,tag);}
     public static void CaptureView(string label,int axis,float offset,bool clip)
     {
@@ -171,7 +203,7 @@ public class AvatarCrossSectionWindow:EditorWindow
             camera.targetTexture=texture;camera.clearFlags=CameraClearFlags.SolidColor;camera.backgroundColor=new Color(.12f,.14f,.17f);
             var normal=win.axis==0?win.avatar.transform.right:win.axis==1?win.avatar.transform.up:win.avatar.transform.forward;
             var centre=win.snapshot.headOrigin;centre[win.axis]+=win.offset;var worldPoint=win.avatar.transform.TransformPoint(centre);
-            Shader.SetGlobalVector("_VRUnitySectionPlane",new Vector4(-normal.x,-normal.y,-normal.z,Vector3.Dot(normal,worldPoint)));
+            Shader.SetGlobalVector("_VRUnitySectionPlane",new Vector4(-normal.x,-normal.y,-normal.z,Vector3.Dot(normal,worldPoint)));Shader.SetGlobalVector("_VRUnitySectionSplit",new Vector4(0,0,0,-1));
             camera.RenderWithShader(Shader.Find("Hidden/VRUnity/EditorSectionClip"),"");
             RenderTexture.active=texture;
             lineMaterial.SetInt("_SrcBlend",(int)UnityEngine.Rendering.BlendMode.SrcAlpha);lineMaterial.SetInt("_DstBlend",(int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
@@ -194,14 +226,25 @@ public class AvatarCrossSectionWindow:EditorWindow
         catch(Exception e){if(e.Message!=lastRefreshError)Debug.LogWarning("Cross-section refresh: "+e.Message);lastRefreshError=e.Message;}
     }
     void OnDisable(){SceneView.duringSceneGui-=DrawScene;EditorApplication.update-=RefreshLive;SetClipShader(null,null);}
-    void Refresh(){if(!avatar)return;snapshot=AvatarAgentCrossSection.Capture(avatar,renderers.Split(','),null);Rebuild();}
+    void Refresh(){if(!avatar)return;snapshot=AvatarAgentCrossSection.Capture(avatar,renderers.Split(','),null,compare,colourPerMesh,compare?Matrix4x4.TRS(homePos,homeRot,Vector3.one):(Matrix4x4?)null);Rebuild();}
     void Rebuild(){if(snapshot!=null)section=AvatarAgentCrossSection.MakeSection(snapshot.meshes,axis,offset);Repaint();SceneView.RepaintAll();}
     void OnGUI()
     {
         EditorGUILayout.LabelField("Actual baked geometry · coordinates relative to Head",EditorStyles.boldLabel);
-        renderers=EditorGUILayout.TextField("Renderers (comma separated; empty = all)",renderers);
+        renderers=EditorGUILayout.TextField("Renderers (names or paths, comma separated; empty = all)",renderers);
         var next=(GameObject)EditorGUILayout.ObjectField("Avatar",avatar,typeof(GameObject),true);
         if(next!=avatar){avatar=next;Refresh();}
+        var nextCompare=(GameObject)EditorGUILayout.ObjectField("Compare with (optional, orange)",compare,typeof(GameObject),true);
+        if(nextCompare!=compare){compare=nextCompare;ResetHome();Refresh();}
+        if(compare&&GUILayout.Button("Reset compare home (treat its current placement as zero offset)")){ResetHome();Refresh();}
+        if(compare)EditorGUILayout.LabelField("Compare offset from home (m)",(compare.transform.position-homePos).ToString("F3"));
+        var nextColours=EditorGUILayout.Toggle("Colour per mesh (else one per target)",colourPerMesh);
+        if(nextColours!=colourPerMesh){colourPerMesh=nextColours;Refresh();}
+        if(compare&&avatar&&GUILayout.Button("Align compare to avatar root (so one plane cuts both)"))
+        {
+            Undo.RecordObject(compare.transform,"Align cross-section compare object");
+            compare.transform.SetPositionAndRotation(avatar.transform.position,avatar.transform.rotation);ResetHome();Refresh();
+        }
         EditorGUI.BeginChangeCheck();
         axis=GUILayout.Toolbar(axis,new[]{"Side slice (X)","Horizontal (Y)","Front slice (Z)"});
         offset=EditorGUILayout.Slider("Offset (metres)",offset,-.5f,.5f);
@@ -218,26 +261,56 @@ public class AvatarCrossSectionWindow:EditorWindow
         }
         EditorGUILayout.EndHorizontal();
         if(section==null)return;
-        foreach(var layer in section.layers){var old=GUI.contentColor;GUI.contentColor=layer.color;EditorGUILayout.LabelField(layer.label);GUI.contentColor=old;}
+        // Legend collapsed by default: long mesh lists would otherwise squeeze the slice canvas.
+        {var old=GUI.contentColor;GUI.contentColor=AvatarAgentCrossSection.AvatarColor;EditorGUILayout.LabelField("Avatar: "+section.layers.Count(l=>!l.compare&&l.segments.Length>0)+" meshes cut");
+         if(compare){GUI.contentColor=AvatarAgentCrossSection.CompareColor;EditorGUILayout.LabelField("Compare ("+compare.name+"): "+section.layers.Count(l=>l.compare&&l.segments.Length>0)+" meshes cut");}GUI.contentColor=old;}
+        showLegend=EditorGUILayout.Foldout(showLegend,"Mesh names",true);
+        if(showLegend)
+        {
+            legendScroll=EditorGUILayout.BeginScrollView(legendScroll,GUILayout.MaxHeight(110));
+            foreach(var layer in section.layers){var old=GUI.contentColor;GUI.contentColor=layer.color;EditorGUILayout.LabelField(layer.label);GUI.contentColor=old;}
+            EditorGUILayout.EndScrollView();
+        }
         Rect canvas=GUILayoutUtility.GetRect(100,100,GUILayout.ExpandWidth(true),GUILayout.ExpandHeight(true));
         EditorGUI.DrawRect(canvas,new Color(.065f,.075f,.09f));
         var all=section.layers.SelectMany(l=>l.segments).SelectMany(s=>new[]{s.a,s.b}).ToArray();if(all.Length==0)return;
         Vector2 lo=new Vector2(all.Min(p=>p.x),all.Min(p=>p.y)),hi=new Vector2(all.Max(p=>p.x),all.Max(p=>p.y));
-        float scale=Mathf.Min((canvas.width-40)/Mathf.Max(hi.x-lo.x,.01f),(canvas.height-55)/Mathf.Max(hi.y-lo.y,.01f));var centre=(lo+hi)/2;
-        Vector3 Map(Vector2 p)=>new Vector3(canvas.center.x+(p.x-centre.x)*scale,canvas.center.y-(p.y-centre.y)*scale,0);
+        float fit=Mathf.Min((canvas.width-40)/Mathf.Max(hi.x-lo.x,.01f),(canvas.height-55)/Mathf.Max(hi.y-lo.y,.01f));var centre=(lo+hi)/2;
+        // Scroll to zoom about the cursor, drag (left or middle) to pan, double-click or the button to reset.
+        var e=Event.current;
+        if(canvas.Contains(e.mousePosition))
+        {
+            if(e.type==EventType.ScrollWheel){float nextZoom=Mathf.Clamp(zoom*Mathf.Pow(1.12f,-e.delta.y),.2f,80);var anchor=e.mousePosition-canvas.center-pan;pan-=anchor*(nextZoom/zoom-1);zoom=nextZoom;e.Use();Repaint();}
+            else if(e.type==EventType.MouseDrag&&(e.button==0||e.button==2)){pan+=e.delta;e.Use();Repaint();}
+            else if(e.type==EventType.MouseDown&&e.clickCount==2){zoom=1;pan=Vector2.zero;e.Use();Repaint();}
+        }
+        float scale=fit*zoom;
+        Vector3 Map(Vector2 p)=>new Vector3(canvas.center.x+pan.x+(p.x-centre.x)*scale,canvas.center.y+pan.y-(p.y-centre.y)*scale,0);
         Handles.BeginGUI();
-        foreach(var layer in section.layers){Handles.color=layer.color;foreach(var segment in layer.segments)Handles.DrawAAPolyLine(2.3f,Map(segment.a),Map(segment.b));}
-        Handles.color=new Color(.3f,.4f,.5f);float bar=.05f*scale;Handles.DrawLine(new Vector3(canvas.x+20,canvas.yMax-20),new Vector3(canvas.x+20+bar,canvas.yMax-20));
-        Handles.EndGUI();GUI.Label(new Rect(canvas.x+20,canvas.yMax-45,180,22),"50 mm · "+(axis==0?"right = front":axis==1?"up = front":"up = head top"));
+        foreach(var layer in section.layers){Handles.color=layer.color;foreach(var segment in layer.segments)
+        {var a=Map(segment.a);var b=Map(segment.b);if(ClipToRect(canvas,ref a,ref b))Handles.DrawAAPolyLine(2.3f,a,b);}}
+        Handles.color=new Color(.3f,.4f,.5f);float bar=(zoom>=4?.005f:.05f)*scale;Handles.DrawLine(new Vector3(canvas.x+20,canvas.yMax-20),new Vector3(canvas.x+20+bar,canvas.yMax-20));
+        Handles.EndGUI();if(GUI.Button(new Rect(canvas.xMax-150,canvas.y+6,144,20),"Reset zoom ("+zoom.ToString("0.#")+"x)")){zoom=1;pan=Vector2.zero;}
+        GUI.Label(new Rect(canvas.x+20,canvas.yMax-45,240,22),(zoom>=4?"5 mm · ":"50 mm · ")+(axis==0?"right = front":axis==1?"up = front":"up = head top"));
+    }
+    // Liang-Barsky: clip a segment to the preview rectangle; false when entirely outside.
+    static bool ClipToRect(Rect r,ref Vector3 a,ref Vector3 b)
+    {
+        float t0=0,t1=1;var d=b-a;
+        bool Edge(float p,float q){if(Mathf.Approximately(p,0))return q>=0;float t=q/p;if(p<0){if(t>t1)return false;if(t>t0)t0=t;}else{if(t<t0)return false;if(t<t1)t1=t;}return true;}
+        if(!Edge(-d.x,a.x-r.xMin)||!Edge(d.x,r.xMax-a.x)||!Edge(-d.y,a.y-r.yMin)||!Edge(d.y,r.yMax-a.y))return false;
+        var start=a;a=start+d*t0;b=start+d*t1;return true;
     }
     void DrawScene(SceneView view)
     {
         if(!sceneOverlay||section==null||!avatar)return;
         var origin=snapshot.headOrigin;
-        Vector3 Unproject(Vector2 v){var p=axis==0?new Vector3(offset,v.y,v.x):axis==1?new Vector3(v.x,offset,v.y):new Vector3(v.x,v.y,offset);return avatar.transform.TransformPoint(p+origin);}
-        foreach(var layer in section.layers){Handles.color=layer.color;foreach(var s in layer.segments)Handles.DrawAAPolyLine(2.5f,Unproject(s.a),Unproject(s.b));}
+        Vector3 Unproject(Vector2 v,bool isCompare){var p=(axis==0?new Vector3(offset,v.y,v.x):axis==1?new Vector3(v.x,offset,v.y):new Vector3(v.x,v.y,offset))+origin;
+            return isCompare&&compare?homePos+homeRot*p:avatar.transform.TransformPoint(p);}
+        foreach(var layer in section.layers){Handles.color=layer.color;foreach(var s in layer.segments)Handles.DrawAAPolyLine(2.5f,Unproject(s.a,layer.compare),Unproject(s.b,layer.compare));}
         Vector3 centre=origin;centre[axis]+=offset;var normal=axis==0?Vector3.right:axis==1?Vector3.up:Vector3.forward;
-        Shader.SetGlobalVector("_VRUnitySectionPlane",new Vector4(-avatar.transform.TransformDirection(normal).x,-avatar.transform.TransformDirection(normal).y,-avatar.transform.TransformDirection(normal).z,Vector3.Dot(avatar.transform.TransformDirection(normal),avatar.transform.TransformPoint(centre))));
+        SetPlanes(avatar,compare,homePos,homeRot,centre,normal);
         Handles.color=new Color(.7f,.8f,1,.3f);Handles.DrawWireDisc(avatar.transform.TransformPoint(centre),avatar.transform.TransformDirection(normal),.25f);
+        if(compare)Handles.DrawWireDisc(homePos+homeRot*centre,homeRot*normal,.25f);
     }
 }
