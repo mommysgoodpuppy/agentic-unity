@@ -154,6 +154,11 @@ def main():
                     help="welded smooth-normal outward inflate in mm on variant mesh before decimation (e.g. 'Jacket=2.0')")
     ap.add_argument("--bake-meshes", action="store_true",
                     help="after decimate, bake simplified meshes into BakedMeshes/ and remove the runtime simplifier")
+    ap.add_argument("--no-mesh", action="store_true",
+                    help="skip probe, PhysBone merging, decimation and baking: a variant for texture work only")
+    ap.add_argument("--no-source-cache", action="store_true",
+                    help="rebuild the source's stats; the cache is keyed by the scene file only, so it goes stale after "
+                         "texture import or material changes")
     ap.add_argument("--render-fast", action="store_true",
                     help="strip heavy animator controllers on temporary render clone for fast geometry QA")
     ap.add_argument("--upload", action="store_true",
@@ -230,6 +235,8 @@ def main():
         ]
     if args.upload and not config.get("slotFrom"):
         raise SystemExit("--upload requires --slot-from (only updates an existing upload slot)")
+    if args.no_source_cache:
+        config["sourceStatsCache"] = ""
     config_path = report_dir / "config.json"
     config_path.write_text(json.dumps(config, indent=2))
     print(f"Variant: {variant}\nReports: {report_dir}", flush=True)
@@ -238,6 +245,8 @@ def main():
     if args.start not in order:
         raise SystemExit(f"--from must be one of {order}")
     todo = order[order.index(args.start):]
+    if args.no_mesh:
+        todo = [t for t in todo if t not in ("analyze", "probe", "autophysbones", "decimate", "bake-meshes")]
 
     batch = []
     if "variant" in todo:
@@ -269,7 +278,7 @@ def main():
     if batch:
         run.stages(batch)
 
-    if "stats" in todo and not args.upload and not args.bake_meshes:
+    if "stats" in todo and "decimate" in todo and not args.upload and not args.bake_meshes:
         for _ in range(2):
             stats, dec = run.report("stats"), run.report("decimate")
             if stats["polyCount"] <= limits["polyCount"]:

@@ -2131,8 +2131,10 @@ public static class AvatarAgentOptimize
         Material flag, Material normal, string outDir, List<string> views, string[] poseNames, bool allModes, string[] hide = null,
         HumanBodyBones? focus = null, bool noOutline = false, HumanBodyBones[] focuses = null, GameObject existingCopy = null)
     {
-        bool ownsCopy = existingCopy == null;
-        var copy = existingCopy ?? BuildCopy(avatar, clone => { if (cfg.renderNoDecimation) NoDecimation(clone); prepare?.Invoke(clone); });
+        // PreviewRenderUtility.Cleanup destroys every object given to AddSingleGO, even one moved back out of the
+        // preview scene, so a reused built copy is rendered through its own instance (no rebuild needed).
+        var copy = existingCopy != null ? UnityEngine.Object.Instantiate(existingCopy)
+            : BuildCopy(avatar, clone => { if (cfg.renderNoDecimation) NoDecimation(clone); prepare?.Invoke(clone); });
         if (cfg.renderAuditBody)
         {
             var body = copy.GetComponentsInChildren<SkinnedMeshRenderer>(true)
@@ -2241,13 +2243,8 @@ public static class AvatarAgentOptimize
         }
         finally
         {
-            if (!ownsCopy && copy != null)
-            {
-                copy.transform.SetParent(null, false);
-                SceneManager.MoveGameObjectToScene(copy, SceneManager.GetActiveScene());
-            }
             utility.Cleanup();
-            if (ownsCopy && copy != null) UnityEngine.Object.DestroyImmediate(copy);
+            if (copy != null) UnityEngine.Object.DestroyImmediate(copy);
         }
     }
 }

@@ -13,11 +13,11 @@ uv run tools/optimize_avatar.py /path/to/Project Assets/VRUnityGenerated/MyAvata
     --fixed-on "Jacket=Outfit/Jacket"     # big overlaid clothing, kept always on
 # Options: --rank Poor|Medium, --keep-full PATH, --base-mesh RENDERER=ASSET, --spatial-cuts FILE,
 #          --inflate RENDERER=MM, --bake-meshes, --render-fast, --decimator NAME,
-#          --decimator-opt KEY=VALUE, --slot-from SCENE, --upload, --cold, --no-render,
+#          --decimator-opt KEY=VALUE, --no-mesh, --no-source-cache, --slot-from SCENE, --upload, --cold, --no-render,
 #          --resume REPORT_DIR --from STAGE, and see --help
 ```
 
-Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and the interactive Unity editor closed. By default the driver uses a persistent warm headless Unity worker (`tools/unity_worker.py`) and batches stages into one invocation (`--cold` falls back to one-shot headless launches). Source stats are content-hash cached under `~/UnityAgentReports/optimize/_source-cache/`.
+Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and the interactive Unity editor closed. By default the driver uses a persistent warm headless Unity worker (`tools/unity_worker.py`) and batches stages into one invocation (`--cold` falls back to one-shot headless launches). Source stats are content-hash cached under `~/UnityAgentReports/optimize/_source-cache/`. The key is the scene file only, so after changing texture imports or materials pass `--no-source-cache`.
 
 Output: a dated scene at `Assets/VRUnityGenerated/Optimized/<scene>-<Rank>-<date>.unity`, and reports,
 renders and contact sheets under `~/UnityAgentReports/optimize/<label>/`. Read `summary.json` first.
