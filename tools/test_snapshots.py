@@ -56,9 +56,16 @@ class SnapshotsTest(unittest.TestCase):
         review = self.project / snapshots.review_path(SCENE, first)
         self.assertEqual(review.read_text(), "version 1")
         self.assertEqual(self.git("status", "--short", "--", snapshots.REVIEW), "")  # never snapshotted
+        # The next open replaces the previous copy rather than adding one.
+        self.git("add", "-A"); self.git("commit", "-q", "-m", "second")
+        second = self.git("rev-parse", "HEAD")
+        with mock.patch.object(snapshots.unity_env, "check_editors", lambda *a, **k: None):
+            snapshots.cmd_open(self.s, argparse.Namespace(ref=second, scene=SCENE))
+        self.assertFalse(review.exists())
+        self.assertEqual(len(snapshots.review_files(self.project)), 1)
         with mock.patch.object(snapshots, "require_closed", lambda *a: None):
             snapshots.cmd_clean(self.s, argparse.Namespace())
-        self.assertFalse(review.exists())
+        self.assertEqual(snapshots.review_files(self.project), [])
 
     def test_unknown_ref_and_bad_label(self):
         with self.assertRaises(SystemExit):

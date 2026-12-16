@@ -112,8 +112,9 @@ uv run tools/snapshots.py /path/to/Project clean                       # delete 
 ```
 
 A checkpoint is a tag, `checkpoint/<date>-<label>`. With the editor open, the `checkpoint` recipe tags the open
-scene as it is, unsaved edits included, without saving it. Review copies all go in
-`Assets/VRUnityGenerated/_Review/`, which the snapshots skip, and `clean` empties it.
+scene as it is, unsaved edits included, without saving it. Review copies go in
+`Assets/VRUnityGenerated/_Review/`, which the snapshots skip. They only exist while you look: each `open` replaces
+the previous one.
 
 Projects with older clutter (dated optimizer variants, `Checkpoints/` scenes) can clear it with
 `uv run tools/prune_generated.py /path/to/Project`. It only reports unless you add `--archive`, and it keeps

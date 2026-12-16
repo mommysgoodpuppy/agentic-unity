@@ -4,16 +4,17 @@
     uv run tools/snapshots.py PROJECT list [--scene SCENE] [-n 20]
     uv run tools/snapshots.py PROJECT checkpoint SCENE LABEL     # tag the saved state; the open editor: `checkpoint` recipe
     uv run tools/snapshots.py PROJECT diff REF [--scene SCENE]
-    uv run tools/snapshots.py PROJECT open REF SCENE             # a review copy in Assets/VRUnityGenerated/_Review/
+    uv run tools/snapshots.py PROJECT open REF SCENE             # a review copy, replacing the previous one
     uv run tools/snapshots.py PROJECT restore REF SCENE          # put the scene back as it was at REF (Unity closed)
-    uv run tools/snapshots.py PROJECT clean                      # delete the review copies
+    uv run tools/snapshots.py PROJECT clean                      # delete review copies (open does this itself)
 
 Snapshots are the separate repository ~/UnitySnapshots/<project>.git that every Unity save commits to (see
 tools/init_snapshots.py). A checkpoint is a tag, checkpoint/<date>-<label>, on a snapshot. REF is anything git
 understands: a checkpoint name (with or without "checkpoint/"), a commit, HEAD~3, or main@{yesterday}.
 
-Review copies are the only scenes this writes into the project, all in one folder that the snapshots skip and
-`clean` empties. They're for looking, comparing and copying things back; nothing should depend on them.
+Review copies are the only scenes this writes into the project: Unity can only open a scene inside Assets. They
+exist only while you look at one. `open` replaces the previous copy (with Unity closed; while it runs, an older
+copy may be the open scene, so it's removed by the next `open` or `clean`), and the snapshots skip the folder.
 """
 import argparse
 import datetime
@@ -129,9 +130,24 @@ def review_path(scene, sha):
     return f"{REVIEW}/{Path(scene).stem}@{sha[:10]}.unity"
 
 
+def review_files(project):
+    review = project / REVIEW
+    return sorted(review.glob("*")) if review.is_dir() else []
+
+
+def remove_review_copies(project, keep=None):
+    """Delete review copies (and their .meta files), except `keep`. Returns how many files went."""
+    gone = [f for f in review_files(project) if keep is None or f.name not in (keep.name, keep.name + ".meta")]
+    for f in gone:
+        f.unlink()
+    return len(gone)
+
+
 def cmd_open(s, args):
     sha, data = s.scene_at(args.ref, args.scene)
     target = s.project / review_path(args.scene, sha)
+    if unity_env.check_editors(s.project, live=False, allow_other_projects=True) is None:
+        remove_review_copies(s.project, keep=target)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     print(f"Review copy: {review_path(args.scene, sha)}")
@@ -152,15 +168,11 @@ def cmd_restore(s, args):
 
 
 def cmd_clean(s, args):
-    review = s.project / REVIEW
-    files = sorted(review.glob("*")) if review.is_dir() else []
-    if not files:
+    if not review_files(s.project):
         print("No review copies.")
         return
     require_closed(s.project, "clean")
-    for f in files:
-        f.unlink()
-    print(f"Removed {len(files)} files from {REVIEW}")
+    print(f"Removed {remove_review_copies(s.project)} files from {REVIEW}")
 
 
 def main(argv=None):
