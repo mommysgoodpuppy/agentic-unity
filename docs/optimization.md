@@ -43,8 +43,9 @@ variant keeps the slot by itself. `--upload` only ever updates a slot the varian
 The source's stats and the probe build are cached under `~/UnityAgentReports/optimize/_cache/<project>/`. The key
 covers the source scene, every asset it depends on (size, date and `.meta`, so texture import and material changes
 count), the settings, and the installed optimizer helper. While those are unchanged, a re-run skips both builds.
-`--no-cache` rebuilds them anyway. Decimation itself still runs on every build: that's Meshia's NDMF pass, and caching
-its output per mesh is a later step.
+`--no-cache` rebuilds them anyway. Decimation runs on every build but isn't worth caching with stock Meshia: on a
+69k-triangle avatar it took 0.13 s for 8 meshes. A re-run's time goes to Unity's startup (the warm worker avoids it)
+and the rest of the NDMF build.
 
 ### Running it
 
