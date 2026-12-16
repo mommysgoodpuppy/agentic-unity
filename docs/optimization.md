@@ -43,9 +43,17 @@ variant keeps the slot by itself. `--upload` only ever updates a slot the varian
 The source's stats and the probe build are cached under `~/UnityAgentReports/optimize/_cache/<project>/`. The key
 covers the source scene, every asset it depends on (size, date and `.meta`, so texture import and material changes
 count), the settings, and the installed optimizer helper. While those are unchanged, a re-run skips both builds.
-`--no-cache` rebuilds them anyway. Decimation runs on every build but isn't worth caching with stock Meshia: on a
-69k-triangle avatar it took 0.13 s for 8 meshes. A re-run's time goes to Unity's startup (the warm worker avoids it)
-and the rest of the NDMF build.
+`--no-cache` rebuilds them anyway.
+
+Decimation is cached when it's baked. Baking is on by default for plugin decimators, which can take minutes, and off
+for stock Meshia, which takes a fraction of a second (0.13 s for 8 meshes on a 69k-triangle avatar). A plugin's result
+for one mesh can depend on the others (clipping between layers), so the key covers the whole avatar as `decimate`
+sees it: every object and component value, and the assets they use (meshes, bones, blendshapes, toggles, animations),
+plus the decimation settings and the installed Meshia packages. Materials, textures and shaders are left out, so look
+changes keep the cached result; anything else, such as a new accessory or a moved bone, decimates again. The three
+latest results per variant are kept in the cache folder, so going back to a recent state is free too. Each run writes
+what the key covered to `decimation-key-input.txt` in the report folder: diff two runs' copies to see why one
+decimated again.
 
 ### Running it
 
@@ -63,7 +71,7 @@ Read `summary.json` first. A new variant has no blueprint ID, so its first uploa
 | probe | On a built copy, count triangles per renderer, PhysBones, animation bindings, parameters. Cached while the source and settings are unchanged |
 | autophysbones | If over the limit, AAO Merge PhysBone for sibling chains with identical settings (skipping chains with nested child PhysBones) |
 | decimate | Apply optional `--inflate` offsets, then add a cascading simplifier (stock Meshia by default, or any registered `IAvatarAgentDecimator` plugin). Rescaled and rebuilt if still over |
-| bake-meshes | Optional (`--bake-meshes`): bake simplified meshes under `BakedMeshes/` with blendshapes intact and remove the runtime simplifier so subsequent uploads skip decimation; re-running `decimate` restores originals automatically |
+| bake-meshes | On by default for plugin decimators (`--bake-meshes` / `--no-bake-meshes`): bake simplified meshes under `BakedMeshes/` with blendshapes intact and remove the runtime simplifier so builds and uploads skip decimation. The result is cached; while the inputs are unchanged, `decimate` puts the cached meshes back instead |
 | stats | SDK stats of the built variant and source (the source's are cached) |
 | render | Source and variant in 15 poses and 16 views (`--render-fast` strips heavy animators on the temporary render clone). `compare_optimized.py` flags new back faces, lost silhouette and bad normals |
 

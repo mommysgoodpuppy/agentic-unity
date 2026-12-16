@@ -109,6 +109,7 @@ public static class AvatarAgentOptimize
         public bool d4rkNaNimation = false;          // fallback: d4rkAvatarOptimizer skinned-mesh merge with NaNimation only (no shader/material rewrite)
         public int physBoneLimit = 32;               // autophysbones merges until the built count is within this
         public float ratioScale = 1f;                // decimate: extra factor on the computed ratio (driver iteration)
+        public bool bakeMeshes;                      // decimate + bake-meshes: bake the result, reusing a cached one
         public DecimationTarget[] decimationTargets = new DecimationTarget[0];
         // decimate: budget share grows with size^sizeExponent (1 = uniform ratio; lower spares small, detailed
         // meshes such as ribbons and shoes and takes more from large ones).
@@ -156,7 +157,7 @@ public static class AvatarAgentOptimize
     }
     [Serializable] public class AnalyzeReport { public string scene; public CutReport[] cuts; public string[] notes; public int removedAutomaticMaskSlots; }
     [Serializable] public class DecimateEntry { public string path; public int sourceTriangles, probeTriangles, meshiaTarget; public bool decimated; public float ratio = 1; }
-    [Serializable] public class DecimateReport { public int probeTotal, fixedTotal, budget, triangleTarget; public float ratio; public DecimateEntry[] entries; public string[] notes; }
+    [Serializable] public class DecimateReport { public int probeTotal, fixedTotal, budget, triangleTarget; public float ratio; public DecimateEntry[] entries; public string[] notes; public string cacheKey; public bool reused; }
     [Serializable] public class SimpleReport { public string stage, scene; public string[] notes; }
 
     const int RayLayer = 31;
@@ -377,6 +378,145 @@ public static class AvatarAgentOptimize
 
     static string CachePath(Config cfg, string kind, string key) =>
         Path.Combine(cfg.cacheDir, $"{kind}-{Path.GetFileNameWithoutExtension(cfg.source)}-{key}.json");
+
+    // ---------- baked decimation cache ----------
+    // A slow decimator (minutes for some plugins) re-runs only when its inputs change. Its result for one mesh can
+    // depend on the others (clipping between layers), so the key covers the whole avatar as decimate sees it: every
+    // object, component value and referenced asset (meshes, bones, blendshapes, toggles), the decimation settings and
+    // the decimator packages. Materials, textures and shaders are left out, so look changes keep the cache.
+
+    static bool LookOnly(Type t) =>
+        t != null && (typeof(Material).IsAssignableFrom(t) || typeof(Texture).IsAssignableFrom(t) || typeof(Shader).IsAssignableFrom(t)
+                      || typeof(ComputeShader).IsAssignableFrom(t));
+
+    public static string DecimationKey(Config cfg, GameObject avatar)
+    {
+        var root = avatar.transform;
+        var sb = new System.Text.StringBuilder();
+        var assets = new HashSet<string>();
+        string Ref(UnityEngine.Object o)
+        {
+            if (o == null) return "null";
+            if (EditorUtility.IsPersistent(o))
+            {
+                string path = AssetDatabase.GetAssetPath(o);
+                if (!string.IsNullOrEmpty(path)) assets.Add(path);
+                return AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out string guid, out long local) ? guid + ":" + local : path;
+            }
+            var t = o is Component c ? c.transform : o is GameObject g ? g.transform : null;
+            string where = t == null ? o.name : t.IsChildOf(root) ? RelPath(t, root) : "/" + t.name;
+            return where + "#" + o.GetType().Name;
+        }
+        foreach (var t in avatar.GetComponentsInChildren<Transform>(true))
+        {
+            sb.Append('>').Append(RelPath(t, root)).Append('|').Append(t.gameObject.activeSelf).Append('|').Append(t.tag).Append('\n');
+            foreach (var c in t.GetComponents<Component>())
+            {
+                if (c == null) { sb.Append("missing\n"); continue; }
+                sb.Append(c.GetType().FullName).Append('\n');
+                var it = new SerializedObject(c).GetIterator();
+                for (bool enter = true; it.Next(enter);)
+                {
+                    enter = true;
+                    if (it.propertyPath == "m_Materials" || it.propertyPath == "m_GameObject") { enter = false; continue; }
+                    switch (it.propertyType)
+                    {
+                        case SerializedPropertyType.ObjectReference:
+                            enter = false;  // its m_FileID/m_PathID children change from load to load
+                            if (it.objectReferenceValue != null && LookOnly(it.objectReferenceValue.GetType())) continue;
+                            sb.Append(it.propertyPath).Append('=').Append(Ref(it.objectReferenceValue)).Append('\n'); break;
+                        case SerializedPropertyType.Integer: case SerializedPropertyType.LayerMask: case SerializedPropertyType.Enum:
+                        case SerializedPropertyType.ArraySize: case SerializedPropertyType.Character:
+                            sb.Append(it.propertyPath).Append('=').Append(it.longValue).Append('\n'); break;
+                        case SerializedPropertyType.Boolean: sb.Append(it.propertyPath).Append('=').Append(it.boolValue).Append('\n'); break;
+                        case SerializedPropertyType.Float: sb.Append(it.propertyPath).Append('=').Append(it.doubleValue.ToString("R")).Append('\n'); break;
+                        case SerializedPropertyType.String: sb.Append(it.propertyPath).Append('=').Append(it.stringValue).Append('\n'); break;
+                        case SerializedPropertyType.ManagedReference: sb.Append(it.propertyPath).Append('=').Append(it.managedReferenceFullTypename).Append('\n'); break;
+                    }
+                }
+            }
+        }
+        // Referenced assets and what they depend on, by size, date and import settings, except the look-only ones.
+        foreach (var dep in AssetDatabase.GetDependencies(assets.ToArray(), true).Distinct().OrderBy(d => d, StringComparer.Ordinal))
+        {
+            if (LookOnly(AssetDatabase.GetMainAssetTypeAtPath(dep))) continue;
+            var fi = new FileInfo(dep);
+            sb.Append(dep).Append('|').Append(fi.Exists ? fi.Length : -1).Append('|').Append(fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0);
+            if (File.Exists(dep + ".meta")) sb.Append('|').Append(Sha(File.ReadAllBytes(dep + ".meta")));
+            sb.Append('\n');
+        }
+        sb.Append("profile=").Append(cfg.profileKey).Append("|ratioScale=").Append(cfg.ratioScale.ToString("R"))
+          .Append("|target=").Append(cfg.triangleTarget).Append("|targets=").Append(JsonUtility.ToJson(new DecimateCfgKey { t = cfg.decimationTargets }));
+        foreach (var pkg in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages()
+                     .Where(p => p.name.IndexOf("meshia", StringComparison.OrdinalIgnoreCase) >= 0).OrderBy(p => p.name))
+            sb.Append('|').Append(pkg.name).Append('@').Append(pkg.version);
+        if (registeredDecimators.TryGetValue(cfg.decimator ?? "", out var plugin)) sb.Append("|plugin=").Append(plugin.Name).Append('@').Append(plugin.ApiVersion);
+        // What the key covers, so a miss can be explained by diffing two runs' copies.
+        File.WriteAllText(Path.Combine(cfg.reportDir, "decimation-key-input.txt"), sb.ToString());
+        return Sha(System.Text.Encoding.UTF8.GetBytes(sb.ToString())).Substring(0, 16);
+    }
+    [Serializable] class DecimateCfgKey { public DecimationTarget[] t; }
+
+    static string Sha(byte[] data)
+    {
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+    }
+
+    [Serializable] class BakedEntry { public string renderer, file; }
+    [Serializable] class BakedManifest { public BakedEntry[] meshes; }
+    static string BakedCacheDir(Config cfg, string key) =>
+        Path.Combine(cfg.cacheDir, $"baked-{Path.GetFileNameWithoutExtension(cfg.variant)}-{key}");
+
+    // On a hit, put the cached baked meshes on the variant (the simplifier is already gone).
+    static bool ReuseBaked(Config cfg, GameObject avatar, string key)
+    {
+        string dir = BakedCacheDir(cfg, key), manifestPath = Path.Combine(dir, "manifest.json");
+        if (!File.Exists(manifestPath)) return false;
+        var manifest = JsonUtility.FromJson<BakedManifest>(File.ReadAllText(manifestPath));
+        var targets = manifest.meshes.Select(m => (m, r: Find(avatar.transform, m.renderer)?.GetComponent<Renderer>())).ToArray();
+        if (targets.Any(x => x.r == null || !File.Exists(Path.Combine(dir, x.m.file))))
+        {
+            Note("Cached baked meshes don't match this avatar; decimating again");
+            return false;
+        }
+        string bakedDir = cfg.assetDir + "/BakedMeshes";
+        Directory.CreateDirectory(bakedDir);
+        foreach (var (m, r) in targets)
+        {
+            string assetPath = bakedDir + "/" + m.file;
+            if (AssetDatabase.LoadAssetAtPath<Mesh>(assetPath) != null) AssetDatabase.DeleteAsset(assetPath);
+            File.Copy(Path.Combine(dir, m.file), assetPath, true);
+            AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+            var mesh = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath) ?? throw new IOException("Cached baked mesh did not import: " + assetPath);
+            if (r is SkinnedMeshRenderer smr) smr.sharedMesh = mesh;
+            else if (r.GetComponent<MeshFilter>() is MeshFilter mf) mf.sharedMesh = mesh;
+            EditorUtility.SetDirty(r);
+        }
+        Directory.SetLastWriteTimeUtc(dir, DateTime.UtcNow);
+        Note($"Inputs unchanged since an earlier bake: reused {targets.Length} decimated meshes from {dir} instead of decimating");
+        return true;
+    }
+
+    static void StoreBaked(Config cfg, List<string> renderers)
+    {
+        var keyPath = Path.Combine(cfg.reportDir, "decimation-key.txt");
+        string key = File.Exists(keyPath) ? File.ReadAllText(keyPath).Trim() : "";
+        if (key.Length == 0 || string.IsNullOrEmpty(cfg.cacheDir)) return;
+        string dir = BakedCacheDir(cfg, key), tmp = dir + ".tmp";
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+        Directory.CreateDirectory(tmp);
+        var entries = renderers.Select(rel => new BakedEntry { renderer = rel, file = SafeName(rel) + ".asset" }).ToArray();
+        foreach (var e in entries) File.Copy(cfg.assetDir + "/BakedMeshes/" + e.file, Path.Combine(tmp, e.file), true);
+        File.WriteAllText(Path.Combine(tmp, "manifest.json"), JsonUtility.ToJson(new BakedManifest { meshes = entries }, true));
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        Directory.Move(tmp, dir);
+        // Keep the three most recent results per variant (going back to a recent state is then free).
+        foreach (var old in new DirectoryInfo(cfg.cacheDir).GetDirectories($"baked-{Path.GetFileNameWithoutExtension(cfg.variant)}-*")
+                     .Where(d => !d.Name.EndsWith(".tmp")).OrderByDescending(d => d.LastWriteTimeUtc).Skip(3))
+            old.Delete(true);
+        Log($"Stored {entries.Length} baked meshes in {dir}");
+    }
 
     // The probe depends only on the source and the profile (the variant is regenerated from them), so it is
     // reused while neither changed.
@@ -1830,6 +1970,14 @@ public static class AvatarAgentOptimize
 
     static void BakeMeshes(Config cfg)
     {
+        var decimatePath = Path.Combine(cfg.reportDir, "decimate.json");
+        if (File.Exists(decimatePath) && JsonUtility.FromJson<DecimateReport>(File.ReadAllText(decimatePath)).reused)
+        {
+            Log("bake-meshes: decimate reused cached baked meshes; nothing to bake");
+            WriteReport(cfg, "bake-meshes", new SimpleReport { stage = "bake-meshes", scene = cfg.variant, notes = new[] { "Reused cached baked meshes" } });
+            return;
+        }
+        var baked = new List<string>();
         var scene = OpenVariant(cfg);
         var avatar = FindAvatar(scene);
         var root = avatar.transform;
@@ -1881,6 +2029,7 @@ public static class AvatarAgentOptimize
                 else if (dstR.GetComponent<MeshFilter>() is MeshFilter mf) mf.sharedMesh = saved;
                 EditorUtility.SetDirty(dstR);
                 bakedCount++;
+                baked.Add(rel);
             }
             AssetDatabase.SaveAssets();
             UnityEngine.Object.DestroyImmediate(copy);
@@ -1889,6 +2038,7 @@ public static class AvatarAgentOptimize
             EditorSceneManager.MarkSceneDirty(scene);
             if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
             Note($"Baked {bakedCount} simplified meshes to {bakedDir} and removed runtime simplifier on {cfg.variant}");
+            StoreBaked(cfg, baked);
             WriteReport(cfg, "bake-meshes", new SimpleReport { stage = "bake-meshes", scene = cfg.variant, notes = notes.ToArray() });
         }
         finally { if (copy != null) UnityEngine.Object.DestroyImmediate(copy); }
@@ -1902,12 +2052,22 @@ public static class AvatarAgentOptimize
         var scene = OpenVariant(cfg);
         var avatar = FindAvatar(scene); var root = avatar.transform;
         RestoreBakedMeshes(cfg, avatar);
-        ApplyInflates(cfg, avatar);
+        // Nothing uses the previous bake now; the bake (or the cache) writes a fresh set, so none goes stale.
+        if (AssetDatabase.IsValidFolder(cfg.assetDir + "/BakedMeshes")) AssetDatabase.DeleteAsset(cfg.assetDir + "/BakedMeshes");
+        string cacheKey = cfg.bakeMeshes && !string.IsNullOrEmpty(cfg.cacheDir) ? DecimationKey(cfg, avatar) : null;
+        File.WriteAllText(Path.Combine(cfg.reportDir, "decimation-key.txt"), cacheKey ?? "");
         foreach (var old in avatar.GetComponentsInChildren<Component>(true).Where(IsMeshiaType).ToArray())
         {
             Note($"Replacing existing {old.GetType().FullName} on {old.name}");
             UnityEngine.Object.DestroyImmediate(old);
         }
+        if (cacheKey != null && ReuseBaked(cfg, avatar, cacheKey))
+        {
+            if (!EditorSceneManager.SaveScene(scene)) throw new IOException("Save failed");
+            WriteReport(cfg, "decimate", new DecimateReport { triangleTarget = cfg.triangleTarget, cacheKey = cacheKey, reused = true, entries = new DecimateEntry[0], notes = notes.ToArray() });
+            return;
+        }
+        ApplyInflates(cfg, avatar);
 
         var keepFull = new HashSet<string>(cfg.keepFull);
         // The face (visemes, eyelids) keeps full resolution: its many blendshapes deform badly when decimated.

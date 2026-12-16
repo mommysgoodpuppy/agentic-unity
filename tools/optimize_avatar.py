@@ -127,7 +127,7 @@ def parse_kv(value, metavar="KEY=VALUE"):
 SETTING_DEFAULTS = {
     "fixedOn": [], "cut": [], "keepFull": [], "automaticCuts": False, "cutBoneProtection": [], "spatialCuts": [],
     "stripSps": False, "d4rkNaNimation": False, "baseMeshes": [], "decimator": "stock", "decimatorOptions": [],
-    "minDecimate": None, "inflateMeshes": [], "bakeMeshes": False, "noMesh": False,
+    "minDecimate": None, "inflateMeshes": [], "bakeMeshes": None, "noMesh": False,
 }
 
 
@@ -205,7 +205,9 @@ def main():
     g.add_argument("--inflate", action="append", metavar="RENDERER=MM",
                    help="welded smooth-normal outward inflate in mm on variant mesh before decimation (e.g. 'Jacket=2.0')")
     g.add_argument("--bake-meshes", action=argparse.BooleanOptionalAction,
-                   help="after decimate, bake simplified meshes into BakedMeshes/ and remove the runtime simplifier")
+                   help="after decimate, bake simplified meshes into BakedMeshes/ and remove the runtime simplifier; "
+                        "the result is cached and reused while the avatar's meshes and settings are unchanged "
+                        "(default: on for plugin decimators, which are slow, off for stock Meshia)")
     g.add_argument("--no-mesh", dest="no_mesh", action=argparse.BooleanOptionalAction,
                    help="skip probe, PhysBone merging, decimation and baking: a variant for texture work only")
     ap.add_argument("--slot-from", default="", metavar="SCENE",
@@ -254,7 +256,8 @@ def main():
     settings, changed = merge_settings(profile, overrides)
     if profile and changed:
         print(f"Settings changed: {', '.join(changed)}", flush=True)
-    args.bake_meshes, args.no_mesh = settings["bakeMeshes"], settings["noMesh"]
+    args.bake_meshes = settings["bakeMeshes"] if settings["bakeMeshes"] is not None else settings["decimator"] != "stock"
+    args.no_mesh = settings["noMesh"]
 
     installed = unity_env.installed_packages(project)
     req = list(REQUIRED_PACKAGES)
@@ -285,7 +288,7 @@ def main():
             else (2000 if settings["decimator"] == "stock" else 0),
             "triangleTarget": limits["polyCount"] - TRIANGLE_MARGIN, "physBoneLimit": limits["physBoneComponents"],
             "ratioScale": profile.get("tuned", {}).get("ratioScale", 1.0),
-            "renderFast": args.render_fast,
+            "renderFast": args.render_fast, "bakeMeshes": args.bake_meshes,
         }
     config["cacheDir"] = cache_dir
     config["profileKey"] = profile_key(settings, args.rank, helper.read_text() if helper.exists() else "")
