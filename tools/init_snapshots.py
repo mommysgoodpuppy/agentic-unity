@@ -26,7 +26,10 @@ EXCLUDE = """# Save snapshots: allowlist of Unity text data only. Binaries are n
 !/Assets/**/
 """ + "".join(f"!/Assets/**/*.{ext}\n" for ext in (
     "meta unity prefab mat asset controller overrideController anim mask physicMaterial lighting preset "
-    "cs asmdef asmref shader cginc hlsl orlsource json").split())
+    "cs asmdef asmref shader cginc hlsl orlsource json").split()) + """\
+# Review copies from tools/snapshots.py open are disposable
+/Assets/VRUnityGenerated/_Review/
+"""
 
 
 def main():

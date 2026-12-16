@@ -529,7 +529,17 @@ public static partial class AvatarAgent
         }
         if (req.command == "checkpoint")
         {
-            RequireDraft(source.scene.path); RequireDraft(req.outputScene);
+            RequireDraft(source.scene.path);
+            if (string.IsNullOrEmpty(req.outputScene))
+            {
+                // Default: a tagged snapshot, not another scene in the project.
+                string tag = AvatarAgentSnapshot.Checkpoint(source.scene, req.label);
+                r.sceneDirty = source.scene.isDirty;
+                r.notes.Add($"Checkpoint {tag} in the save snapshots; the open scene is unchanged (still {(r.sceneDirty ? "unsaved" : "saved")}). " +
+                            "tools/snapshots.py lists, opens and restores it.");
+                return r;
+            }
+            RequireDraft(req.outputScene);
             if (File.Exists(req.outputScene)) throw new IOException("Checkpoint exists");
             Directory.CreateDirectory(Path.GetDirectoryName(req.outputScene));
             AssetDatabase.Refresh();

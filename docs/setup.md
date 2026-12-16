@@ -97,6 +97,24 @@ uv run tools/init_snapshots.py /path/to/Project
 
 This makes `~/UnitySnapshots/<project>.git`, separate from any repository the project has. With the
 avatar helpers installed, each save commits Unity's text data in the background. Textures, models
-and audio are left out, so it isn't a full backup. Recover with
-`git --git-dir=$HOME/UnitySnapshots/<project>.git log`, then `diff` or `restore`. If it stops
-working, see `Library/VRUnityAgent/Snapshot/last.log`. It uses `/bin/sh`, so it is Linux/macOS only.
+and audio are left out, so it isn't a full backup. If it stops working, see
+`Library/VRUnityAgent/Snapshot/last.log`. It uses `/bin/sh`, so it is Linux/macOS only.
+
+The snapshots are the project's history, so there's no need to keep copies of scenes in the project:
+
+```sh
+uv run tools/snapshots.py /path/to/Project list [--scene SCENE]        # checkpoints and recent saves
+uv run tools/snapshots.py /path/to/Project checkpoint SCENE good-fit   # tag the saved state
+uv run tools/snapshots.py /path/to/Project diff good-fit --scene SCENE
+uv run tools/snapshots.py /path/to/Project open good-fit SCENE         # a review copy to look at
+uv run tools/snapshots.py /path/to/Project restore good-fit SCENE      # put it back (Unity closed)
+uv run tools/snapshots.py /path/to/Project clean                       # delete the review copies
+```
+
+A checkpoint is a tag, `checkpoint/<date>-<label>`. With the editor open, the `checkpoint` recipe tags the open
+scene as it is, unsaved edits included, without saving it. Review copies all go in
+`Assets/VRUnityGenerated/_Review/`, which the snapshots skip, and `clean` empties it.
+
+Projects with older clutter (dated optimizer variants, `Checkpoints/` scenes) can clear it with
+`uv run tools/prune_generated.py /path/to/Project`. It only reports unless you add `--archive`, and it keeps
+anything that holds an upload slot or is still referenced.

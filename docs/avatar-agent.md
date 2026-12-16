@@ -77,7 +77,7 @@ avatar; without it, the single active avatar is used, and more than one is an er
 | `edit` | Validated visibility, transform, blendshape or material edits as one Undo step |
 | `undo`, `redo` | Live: Unity's shared Undo stack, which includes your own manual edits |
 | `save` | Save the open generated draft |
-| `checkpoint` | Save a copy as a new scene, without touching the open file |
+| `checkpoint` | Tag the open scene as it is, unsaved edits included, in the [save snapshots](setup.md#save-snapshots) (`label` names it). The scene isn't saved or copied. With `outputScene`, it saves a scene copy instead |
 | `refresh` | Refresh the asset database |
 | `audit-meshes`, `swap-meshes` | Inventory real mesh subassets and sources; swap meshes after rig, bindpose and material checks |
 | `inspect-accessory`, `attach-accessory`, `export-accessory` | Lift a skinned accessory and its bones from another outfit into a reusable prefab |
