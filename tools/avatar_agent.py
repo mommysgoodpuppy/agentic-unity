@@ -12,6 +12,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unity_env  # noqa: E402
 import focus_unity  # noqa: E402
+import updates  # noqa: E402
 
 
 def main():
@@ -24,6 +25,7 @@ def main():
     parser.add_argument("--no-focus-fallback", action="store_true", help="do not briefly focus a stalled live editor (optional KDE Plasma 6 fallback)")
     parser.add_argument("--allow-other-editors", action="store_true", help="proceed although Unity editors on other projects are running")
     args = parser.parse_args()
+    updates.print_notices(args.project.resolve())
     request = json.loads(args.recipe.read_text())
     if request.get("command") not in ("list", "inspect", "assemble", "import", "preview", "open", "frame", "edit", "undo", "redo", "checkpoint", "audit-meshes", "swap-meshes", "refresh", "inspect-accessory", "attach-accessory", "export-accessory", "fix-accessory-bounds", "audit-accessory-bounds", "attach-prefab", "place-prefab", "closeup", "scene-view", "add-toggle", "add-fury-slider", "save", "upload", "invoke"):
         parser.error("Unsupported avatar command")

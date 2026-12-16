@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unity_env  # noqa: E402
+import updates  # noqa: E402
 
 
 def display_env():
@@ -188,6 +189,7 @@ def main():
 
     project = args.project.resolve()
     if args.action == "start":
+        updates.print_notices(project)
         ensure_started(project)
     elif args.action == "status":
         pids = unity_pids_for_project(project)

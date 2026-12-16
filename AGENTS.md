@@ -15,6 +15,8 @@ project lives here.
 - `unity/avatar/`, `unity/world/`: editor scripts, installed into a project by
   `tools/install_helpers.py`. Edit them here, not in the installed copy.
 - `tools/`: scripts that drive Unity. `unity_env.py` holds the shared editor lookup.
+- `tools/updates.py` tells users when their checkout is behind or a project's installed helpers are stale;
+  the main tools print its notices at start. `templates/AGENTS.md` tells project agents to run it.
 - `examples/`: worked examples of an agent modeling and shading from code. Not installed. Not re-run since
   being copied.
 - `templates/AGENTS.md`: the rules for a user's own project. When someone starts work on a project

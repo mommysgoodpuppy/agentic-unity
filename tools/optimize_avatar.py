@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_optimized  # noqa: E402
 import unity_env  # noqa: E402
 import unity_worker  # noqa: E402
+import updates  # noqa: E402
 
 LIMITS = {
     "Medium": {
@@ -225,6 +226,7 @@ def main():
     args = ap.parse_args()
 
     project = args.project.resolve()
+    updates.print_notices(project)
     if not (project / args.source).is_file():
         raise SystemExit(f"No scene {args.source} in {project}")
 

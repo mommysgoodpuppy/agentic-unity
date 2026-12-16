@@ -31,6 +31,17 @@ These tools grew out of real avatar and world projects on Linux. See [What's tes
    uv run tools/avatar_agent.py /path/to/Project /tmp/inspect.json --batch   # the project must be closed in Unity
    ```
 
+6. Keep it current. This repo changes often, and each project has its own copy of the helpers:
+
+   ```sh
+   git pull
+   uv run tools/install_helpers.py /path/to/Project --kind avatar
+   ```
+
+   `uv run tools/updates.py /path/to/Project` says whether either is needed. The main tools print the same
+   `[update]` notice when they start; they fetch at most once a day. Set `AGENTIC_UNITY_NO_UPDATE_CHECK=1`
+   to turn that off.
+
 ## Two ways to work
 
 Tell your agent which you want, or let it ask:
