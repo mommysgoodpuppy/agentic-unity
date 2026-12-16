@@ -94,6 +94,12 @@ an agent can update it, if you allow that.
   been run in this form.
 - **Not run on these copies yet:** the SDK-panel `upload` command, a world publish, and the revert when an `edit` fails
   partway (bad batches were all rejected before applying).
+- **Re-runnable optimizer variants, snapshot checkpoints and pruning (16 December 2026),** on a real avatar project:
+  the optimizer regenerated one variant in place, and an unchanged re-run reused the cached source stats and probe
+  (49 s, then 13 s). The `checkpoint` recipe's snapshot tag captured an unsaved edit without saving the scene (run
+  headless through a test method). `snapshots.py` list, checkpoint, diff, open and clean, and `prune_generated.py
+  --archive`, ran against the same project. Slot keeping and the hand-edit refusal have unit tests only, and
+  `checkpoint` hasn't been run in an open editor yet.
 - **Windows and macOS are untested.** The editor lookup handles them, and on those systems the Linux-only
   `-force-vulkan` is left out. `vrchat_local_test.py`, `copy_unity_project.py` and save snapshots are
   Linux/macOS-minded (Steam and Proton paths, `findmnt`, `/bin/sh`).

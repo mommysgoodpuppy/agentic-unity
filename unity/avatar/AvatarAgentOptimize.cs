@@ -2,8 +2,10 @@
 //   Unity -batchmode -force-vulkan -projectPath <proj> -executeMethod AvatarAgentOptimize.Run \
 //     -optConfig /abs/private/config.json -optStage <stage> -logFile <log>
 // Stages, in order:
-//   variant   copy the source scene to a new variant scene: clear the blueprint ID, rename,
-//             fix big overlaid clothing on (drop its MA toggle), add AAO Trace and Optimize.
+//   variant   (re)generate the variant scene from the source: keep the existing variant's blueprint ID (or
+//             slotFrom's; cleared for a new variant), rename, fix big overlaid clothing on (drop its MA
+//             toggle), add AAO Trace and Optimize. The variant is derived, never hand-edited: the driver
+//             refuses to overwrite one that changed since it was generated.
 //   analyze   remove generated automatic cuts by default; with explicit automaticCuts opt-in,
 //             ray cast a built copy in several poses and generate AAO UV-mask cuts.
 //   probe     build a copy without decimation or automatic mesh merging; per-renderer triangles.
@@ -69,6 +71,10 @@ public static class AvatarAgentOptimize
         public string source, variant, assetDir, avatarName, reportDir, rank = "Poor";
         // Optional cached stats-source.json path keyed by source scene hash/mtime, to avoid rebuilding the source every run.
         public string sourceStatsCache = "";
+        // Stage caches keyed by DependencyKey(source) (+ profileKey for the probe): files in this directory.
+        // Unlike sourceStatsCache (scene file only), this notices texture import and material changes.
+        public string cacheDir = "";
+        public string profileKey = "";   // hash of the declarative optimization profile, from the driver
         // An earlier optimized scene of the same variant whose upload slot (blueprint ID) this one continues.
         // Without it the copied ID is cleared and the first upload creates a new slot.
         public string slotFrom = "";
@@ -217,7 +223,7 @@ public static class AvatarAgentOptimize
                         }
                         else Note($"PhysBones {pbProbe.physBoneComponents} already within {cfg.physBoneLimit}; skipping autophysbones");
                         break;
-                    case "probe": Stats(cfg, "probe"); break;
+                    case "probe": CachedProbe(cfg); break;
                     case "breakdown": Stats(cfg, "breakdown"); break;
                     case "decimate": Decimate(cfg); break;
                     case "bake-meshes": BakeMeshes(cfg); break;
@@ -346,6 +352,43 @@ public static class AvatarAgentOptimize
     const string RemoveMeshByMaskType = "Anatawa12.AvatarOptimizer.RemoveMeshByMask";
     const string MeshiaCascadeType = "Meshia.MeshSimplification.Ndmf.MeshiaCascadingAvatarMeshSimplifier";
     const string MeshiaEntryType = "Meshia.MeshSimplification.Ndmf.MeshiaCascadingAvatarMeshSimplifierRendererEntry";
+
+    static string NullIfEmpty(string s) => string.IsNullOrEmpty(s) ? null : s;
+
+    // Content key of a scene and everything it depends on: the scene file's bytes, plus each dependency's
+    // size, modification time and .meta contents (so texture import and material changes count).
+    public static string DependencyKey(string scenePath)
+    {
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            string Hex(byte[] b) => BitConverter.ToString(b).Replace("-", "").ToLowerInvariant();
+            var sb = new System.Text.StringBuilder();
+            foreach (var dep in AssetDatabase.GetDependencies(scenePath, true).OrderBy(d => d, StringComparer.Ordinal))
+            {
+                var fi = new FileInfo(dep);
+                sb.Append(dep).Append('|').Append(fi.Exists ? fi.Length : -1).Append('|').Append(fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0);
+                if (File.Exists(dep + ".meta")) sb.Append('|').Append(Hex(sha.ComputeHash(File.ReadAllBytes(dep + ".meta"))));
+                sb.Append('\n');
+            }
+            sb.Append(Hex(sha.ComputeHash(File.ReadAllBytes(scenePath))));
+            return Hex(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(sb.ToString()))).Substring(0, 16);
+        }
+    }
+
+    static string CachePath(Config cfg, string kind, string key) =>
+        Path.Combine(cfg.cacheDir, $"{kind}-{Path.GetFileNameWithoutExtension(cfg.source)}-{key}.json");
+
+    // The probe depends only on the source and the profile (the variant is regenerated from them), so it is
+    // reused while neither changed.
+    static void CachedProbe(Config cfg)
+    {
+        if (string.IsNullOrEmpty(cfg.cacheDir) || string.IsNullOrEmpty(cfg.profileKey)) { Stats(cfg, "probe"); return; }
+        string cached = CachePath(cfg, "probe", DependencyKey(cfg.source) + "-" + cfg.profileKey);
+        string dst = Path.Combine(cfg.reportDir, "probe.json");
+        if (File.Exists(cached)) { File.Copy(cached, dst, true); Log("probe: unchanged source and profile; reused " + cached); return; }
+        Stats(cfg, "probe");
+        Directory.CreateDirectory(cfg.cacheDir); File.Copy(dst, cached, true);
+    }
 
     static string BlueprintId(string scenePath)
     {
@@ -497,8 +540,11 @@ public static class AvatarAgentOptimize
 
     static void Variant(Config cfg)
     {
-        if (File.Exists(cfg.variant)) throw new InvalidOperationException("Variant exists; choose a new dated path: " + cfg.variant);
-        string slotId = SlotId(cfg);
+        // Regenerated in place: an existing variant keeps its upload slot. The driver checks it wasn't hand-edited.
+        bool regenerate = File.Exists(cfg.variant);
+        string slotId = SlotId(cfg) ?? (regenerate ? NullIfEmpty(BlueprintId(cfg.variant)) : null);
+        if (slotId != null && slotId == NullIfEmpty(BlueprintId(cfg.source)))
+            throw new InvalidOperationException("The variant has the source avatar's own blueprint ID; refusing to reuse it");
         var scene = EditorSceneManager.OpenScene(cfg.source, OpenSceneMode.Single);
         Directory.CreateDirectory(Path.GetDirectoryName(cfg.variant));
         if (!EditorSceneManager.SaveScene(scene, cfg.variant, true)) throw new IOException("Could not save variant copy");
@@ -506,7 +552,7 @@ public static class AvatarAgentOptimize
         scene = EditorSceneManager.OpenScene(cfg.variant, OpenSceneMode.Single);
         var avatar = FindAvatar(scene);
         var root = avatar.transform;
-        Note($"Copied {cfg.source} -> {cfg.variant}");
+        Note((regenerate ? "Regenerated " : "Copied ") + $"{cfg.source} -> {cfg.variant}");
 
         if (string.IsNullOrWhiteSpace(cfg.avatarName)) cfg.avatarName = $"{avatar.name} ({cfg.rank})";
         avatar.name = cfg.avatarName;
@@ -516,7 +562,7 @@ public static class AvatarAgentOptimize
         pso.FindProperty("blueprintId").stringValue = slotId ?? "";
         pso.ApplyModifiedPropertiesWithoutUndo();
         Note(slotId != null
-            ? $"Renamed avatar to '{cfg.avatarName}'; continues the upload slot of {cfg.slotFrom}"
+            ? $"Renamed avatar to '{cfg.avatarName}'; keeps upload slot from {(string.IsNullOrEmpty(cfg.slotFrom) ? "the previous variant" : cfg.slotFrom)}"
             : $"Renamed avatar to '{cfg.avatarName}'; blueprint ID cleared (had one: {hadId}). A new ID is assigned on first upload.");
 
         foreach (var f in cfg.fixedOn)
@@ -1513,6 +1559,7 @@ public static class AvatarAgentOptimize
         if (stage == "stats")
         {
             var dstSource = Path.Combine(cfg.reportDir, "stats-source.json");
+            if (!string.IsNullOrEmpty(cfg.cacheDir)) cfg.sourceStatsCache = CachePath(cfg, "stats-source", DependencyKey(cfg.source));
             if (!string.IsNullOrEmpty(cfg.sourceStatsCache) && File.Exists(cfg.sourceStatsCache))
             {
                 File.Copy(cfg.sourceStatsCache, dstSource, true);

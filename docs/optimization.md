@@ -1,7 +1,8 @@
 # Optimized avatar variants
 
-Make a Poor or Medium copy of an avatar in one command. All of the optimization is build-time NDMF
-components, so the variant scene's meshes and your source scene stay as they were.
+Make a Poor or Medium variant of an avatar in one command, and keep it up to date as you edit the avatar. All of
+the optimization is build-time NDMF components, so the variant scene's meshes and your source scene stay as they
+were.
 
 Tool versions and the rank limits were checked in October 2026. Check them again: see VRChat's
 [PC rank table](https://creators.vrchat.com/avatars/avatar-performance-ranking-system/).
@@ -9,30 +10,60 @@ Tool versions and the rank limits were checked in October 2026. Check them again
 ## The pipeline
 
 ```sh
-uv run tools/optimize_avatar.py /path/to/Project Assets/VRUnityGenerated/MyAvatar.unity \
+uv run tools/optimize_avatar.py /path/to/Project Assets/VRUnityGenerated/MyAvatar.unity --rank Poor \
     --fixed-on "Jacket=Outfit/Jacket"     # big overlaid clothing, kept always on
-# Options: --rank Poor|Medium, --keep-full PATH, --base-mesh RENDERER=ASSET, --spatial-cuts FILE,
-#          --inflate RENDERER=MM, --bake-meshes, --render-fast, --decimator NAME,
-#          --decimator-opt KEY=VALUE, --no-mesh, --no-source-cache, --slot-from SCENE, --upload, --cold, --no-render,
-#          --resume REPORT_DIR --from STAGE, and see --help
+# Settings (saved, see below): --fixed-on, --keep-full PATH, --cut PATH, --base-mesh RENDERER=ASSET,
+#          --spatial-cuts FILE, --inflate RENDERER=MM, --bake-meshes, --decimator NAME, --decimator-opt KEY=VALUE,
+#          --min-decimate N, --strip-sps, --d4rk-nanimation, --automatic-cuts, --no-mesh (each --no-X turns one off)
+# This run: --upload, --slot-from SCENE, --force, --no-cache, --render-fast, --no-render, --cold, --from STAGE
 ```
 
-Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and the interactive Unity editor closed. By default the driver uses a persistent warm headless Unity worker (`tools/unity_worker.py`) and batches stages into one invocation (`--cold` falls back to one-shot headless launches). Source stats are content-hash cached under `~/UnityAgentReports/optimize/_source-cache/`. The key is the scene file only, so after changing texture imports or materials pass `--no-source-cache`.
+After an edit to the avatar, run it again with just the project, scene and rank.
 
-Output: a dated scene at `Assets/VRUnityGenerated/Optimized/<scene>-<Rank>-<date>.unity`, and reports,
-renders and contact sheets under `~/UnityAgentReports/optimize/<label>/`. Read `summary.json` first.
-Nothing is uploaded unless `--upload` and `--slot-from` are both passed; without `--slot-from`, the
-variant's blueprint ID is cleared so its first upload needs a new slot.
+### One variant per avatar, regenerated
+
+The variant lives at `Assets/VRUnityGenerated/Optimized/<scene>-<Rank>.unity`. Each run regenerates it from the
+current source scene in place, so no dated copies pile up, and it keeps its upload slot (blueprint ID) from one run
+to the next. Earlier versions are in the [save snapshots](setup.md#save-snapshots), not in the project. Dated
+variants from before this change can be cleared with `tools/prune_generated.py`.
+
+Its settings live beside it in `<scene>-<Rank>.optimize.json`: fixed-on toggles, cuts, decimation and the rest.
+Flags you pass are saved there, and later runs read them, so the file is the variant's definition. Edit it directly
+if you like. It also keeps the tuned decimation ratio from the last run, so the next one usually needs no retry,
+and a fingerprint of the variant as generated.
+
+**Don't edit the variant scene by hand.** The next run would overwrite it, so the driver refuses when the scene
+changed since it was generated. Put the change in the source or the settings instead, or pass `--force`.
+
+To move an older dated variant's upload slot to the new one, pass `--slot-from` once with that scene. After that the
+variant keeps the slot by itself. `--upload` only ever updates a slot the variant already has.
+
+### Re-runs reuse what didn't change
+
+The source's stats and the probe build are cached under `~/UnityAgentReports/optimize/_cache/<project>/`. The key
+covers the source scene, every asset it depends on (size, date and `.meta`, so texture import and material changes
+count), the settings, and the installed optimizer helper. While those are unchanged, a re-run skips both builds.
+`--no-cache` rebuilds them anyway. Decimation itself still runs on every build: that's Meshia's NDMF pass, and caching
+its output per mesh is a later step.
+
+### Running it
+
+Needs AAO and Meshia ([full list](dependencies.md#the-optimizer-has-the-most-dependencies)), and the interactive
+Unity editor closed. By default the driver uses a persistent warm headless Unity worker (`tools/unity_worker.py`) and
+batches stages into one invocation (`--cold` falls back to one-shot headless launches).
+
+Reports, renders and contact sheets go to `~/UnityAgentReports/optimize/<scene>-<Rank>/`, replaced on each run.
+Read `summary.json` first. A new variant has no blueprint ID, so its first upload is by hand in the SDK panel.
 
 | Stage | What it does |
 | --- | --- |
-| variant | Copy the scene, rename, clear the blueprint ID. Fix `--fixed-on` clothing on. Add root MA Mesh Settings (so merged meshes light alike) and AAO Trace and Optimize |
+| variant | Regenerate the variant from the source, keeping its blueprint ID (none for a new one), and rename it. Fix `--fixed-on` clothing on. Add root MA Mesh Settings (so merged meshes light alike) and AAO Trace and Optimize |
 | analyze | Optional hidden-surface cuts, **off unless you pass `--automatic-cuts`** |
-| probe | On a built copy, count triangles per renderer, PhysBones, animation bindings, parameters |
+| probe | On a built copy, count triangles per renderer, PhysBones, animation bindings, parameters. Cached while the source and settings are unchanged |
 | autophysbones | If over the limit, AAO Merge PhysBone for sibling chains with identical settings (skipping chains with nested child PhysBones) |
 | decimate | Apply optional `--inflate` offsets, then add a cascading simplifier (stock Meshia by default, or any registered `IAvatarAgentDecimator` plugin). Rescaled and rebuilt if still over |
 | bake-meshes | Optional (`--bake-meshes`): bake simplified meshes under `BakedMeshes/` with blendshapes intact and remove the runtime simplifier so subsequent uploads skip decimation; re-running `decimate` restores originals automatically |
-| stats | SDK stats of the built variant and source |
+| stats | SDK stats of the built variant and source (the source's are cached) |
 | render | Source and variant in 15 poses and 16 views (`--render-fast` strips heavy animators on the temporary render clone). `compare_optimized.py` flags new back faces, lost silhouette and bad normals |
 
 `summary.json` should show no new unresolved animation bindings, and only the fixed-on toggles'
