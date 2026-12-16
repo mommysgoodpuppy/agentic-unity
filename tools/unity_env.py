@@ -71,3 +71,43 @@ def editor_open(project):
     except FileNotFoundError:
         return False  # No pgrep here; Unity itself refuses a project that's open.
     return str(Path(project).resolve()) in listing
+
+
+def unity_editors(proc=Path("/proc")):
+    """Running Unity editor processes as (pid, project path, batch mode). Helper processes
+    (shader compiler, ILPP runner, licensing) have other executable names and are not listed."""
+    found = []
+    for cmdline in Path(proc).glob("[0-9]*/cmdline"):
+        try:
+            args = [os.fsdecode(a) for a in cmdline.read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if not args or Path(args[0]).name not in ("Unity", "Unity.exe") or "-projectPath" not in args:
+            continue
+        index = args.index("-projectPath")
+        if index + 1 >= len(args):
+            continue
+        found.append((int(cmdline.parent.name), Path(args[index + 1]).resolve(), "-batchmode" in args))
+    return sorted(found)
+
+
+def check_editors(project, live, allow_other_projects=False, proc=Path("/proc")):
+    """Fail early unless the running editors fit the job. Live: exactly one editor, on this project.
+    Batch: none on this project. Several editors block one another on some machines, so editors on
+    other projects also fail unless allow_other_projects. Returns an error message, or None."""
+    project = Path(project).resolve()
+    editors = unity_editors(proc)
+    mine = [e for e in editors if e[1] == project]
+    others = [e for e in editors if e[1] != project]
+    describe = lambda es: "; ".join(f"pid {pid} {path}{' (batch)' if batch else ''}" for pid, path, batch in es)
+    if live and not mine:
+        return f"No Unity editor has {project} open; open it first (or use --batch with Unity closed)"
+    if live and len(mine) > 1:
+        return f"More than one Unity process has this project open: {describe(mine)}. Close all but one"
+    if not live and mine:
+        return f"This project already has a Unity editor running ({describe(mine)}); close it or use a separate working copy"
+    if others and not allow_other_projects:
+        return (f"Other Unity editors are running: {describe(others)}. Several editors can block one another; "
+                "close them, or pass --allow-other-editors")
+    return None
+

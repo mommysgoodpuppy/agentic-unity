@@ -22,10 +22,14 @@ def main():
     parser.add_argument("--batch", action="store_true", help="start Unity without a GUI; project must be closed")
     parser.add_argument("--editor", type=Path, help="Unity binary; otherwise derive version from project")
     parser.add_argument("--no-focus-fallback", action="store_true", help="do not briefly focus a stalled live editor (optional KDE Plasma 6 fallback)")
+    parser.add_argument("--allow-other-editors", action="store_true", help="proceed although Unity editors on other projects are running")
     args = parser.parse_args()
     request = json.loads(args.recipe.read_text())
     if request.get("command") not in ("list", "inspect", "assemble", "import", "preview", "open", "frame", "edit", "undo", "redo", "checkpoint", "audit-meshes", "swap-meshes", "refresh", "inspect-accessory", "attach-accessory", "export-accessory", "fix-accessory-bounds", "audit-accessory-bounds", "attach-prefab", "place-prefab", "closeup", "scene-view", "add-toggle", "add-fury-slider", "save", "upload", "invoke"):
         parser.error("Unsupported avatar command")
+    problem = unity_env.check_editors(args.project, live=not args.batch, allow_other_projects=args.allow_other_editors)
+    if problem:
+        parser.error(problem)
     queue = args.project.resolve() / "Library/VRUnityAgent"
     queue.mkdir(mode=0o700, parents=True, exist_ok=True)
     queue.chmod(0o700)
@@ -37,15 +41,6 @@ def main():
         if not request.get("scene"):
             parser.error("batch recipe requires scene")
         editor = unity_env.find_editor(args.project, args.editor)
-        for process in Path("/proc").glob("[0-9]*/cmdline"):
-            try:
-                command = process.read_bytes().split(b"\0")
-                if command and Path(os.fsdecode(command[0])).name == "Unity" and b"-projectPath" in command:
-                    index = command.index(b"-projectPath")
-                    if Path(os.fsdecode(command[index + 1])).resolve() == args.project.resolve():
-                        parser.error("This project already has a Unity editor running; close it or use a separate working copy")
-            except (OSError, IndexError):
-                continue
         recipe = args.recipe.resolve()
         log = queue / (key + ".editor.log")
         print(f"Private log: {log}", flush=True)

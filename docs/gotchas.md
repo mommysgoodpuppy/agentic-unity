@@ -4,6 +4,7 @@ Things that cost real time. Have your agent read this before its first session o
 
 ## Batch mode
 
+- **One Unity editor at a time.** `avatar_agent.py` fails early unless exactly one editor has the project open (live) or none does (`--batch`), and when editors on other projects are running, since several editors can block one another. `--allow-other-editors` (or `AGENTIC_UNITY_ALLOW_OTHER_EDITORS=1` for the warm worker) overrides the other-project check.
 - **Unity exits 0 after an exception** in `-executeMethod` unless the method calls
   `EditorApplication.Exit(1)`. Don't trust the exit code alone: have the method report success.
 - **Only one editor per project.** Batch mode refuses a project that's open.

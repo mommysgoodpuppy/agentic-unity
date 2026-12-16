@@ -94,6 +94,10 @@ def ensure_started(project: Path, startup_timeout: float = 120.0) -> int:
             return res["pid"]
         raise RuntimeError(f"Existing worker (pid {workers}) failed ping: {res}")
 
+    others_projects = [e for e in unity_env.unity_editors() if e[1] != project]
+    if others_projects and os.environ.get("AGENTIC_UNITY_ALLOW_OTHER_EDITORS") != "1":
+        raise RuntimeError("Other Unity editors are running (" + "; ".join(f"pid {pid} {path}" for pid, path, _ in others_projects)
+                           + "). Several editors can block one another; close them or set AGENTIC_UNITY_ALLOW_OTHER_EDITORS=1.")
     # Clean stale flags/queue
     wdir = worker_dir(project)
     wdir.mkdir(parents=True, exist_ok=True)
