@@ -11,7 +11,7 @@ Install with `tools/install_helpers.py PROJECT --kind world`. For complete examp
 ## Generate the scene from code
 
 Keep the source in a Git repo, symlink it into the project (`ln -s ~/git/myworld/unity
-Assets/myworld`), and have an editor script build the scene from scratch on each export. That makes
+Assets/myworld`; link the folder, never single files, whose edits Unity ignores: see [gotchas.md](gotchas.md)), and have an editor script build the scene from scratch on each export. That makes
 the scene reviewable, and no one is tempted to hand-edit a generated file. `.meta` files and compiled
 UdonSharp assets change with the scripts, and belong in Git.
 

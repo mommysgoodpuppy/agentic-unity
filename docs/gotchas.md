@@ -18,6 +18,11 @@ Things that cost real time. Have your agent read this before its first session o
 - **The agent's shell may have no display variables.** Headless Unity with graphics needs `DISPLAY` or
   `WAYLAND_DISPLAY`, `XAUTHORITY` and `XDG_RUNTIME_DIR`; on Linux get them from
   `systemctl --user show-environment`. The tools here do.
+- **Never symlink a single script into a project; link its folder or copy it.** Unity checks the date of the link, not of the file
+  behind it, so your edits are silently ignored: no error, and the old code keeps running until something else forces a
+  recompile. A symlinked folder and a local package (`"file:/path"` in `Packages/manifest.json`) do pick up edits. Tested in batch mode with
+  Unity 2022.3.22f1 on Linux. If a change seems to have no effect, check for a link (`find Assets -type l`) and compare the
+  time of `Library/ScriptAssemblies/*.dll` with your edit. `touch -h <link>` makes Unity notice.
 - **Long runs belong in the background.** The first import and full builds take minutes.
 - **Sharing a project between two editors:** make a full separate copy, with its own `Library`. Don't
   hard-link writable assets or caches.

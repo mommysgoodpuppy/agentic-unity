@@ -34,6 +34,8 @@
   a Windows drive are read-only: edit a working copy.
 - Before guessing a hierarchy path, inspect. Do not hand-edit scene YAML unless Unity is closed and
   you made a backup.
+- Never symlink single scripts into the project: Unity silently ignores edits behind a file symlink and
+  keeps running the old code. Copy the file, or link its whole folder.
 - Unity can crash: save the open draft after each change the owner confirmed or that passed its
   checks. Don't save a scene whose on-disk copy may be newer than the loaded one (after a batch run,
   for example); reload it first.
