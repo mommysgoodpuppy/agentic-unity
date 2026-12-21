@@ -63,6 +63,7 @@ public static class AvatarAgentWorker
     static string ActiveFlagPath => Path.Combine(RootDir, "worker.active");
 
     static bool attached;
+    internal static bool Running => attached;
     static bool busy;
     static string startedAt;
     static readonly List<string> captured = new List<string>();
@@ -412,7 +413,12 @@ public static class AgentJob
     /// Use instead of EditorApplication.Exit, which would end the worker.
     public static void Exit(int exitCode)
     {
-        if (!warm) { EditorApplication.Exit(exitCode); return; }
+        if (!warm)
+        {
+            // Code from an earlier job can still be hooked into the editor (update callbacks, play-mode objects); it must not end the worker.
+            if (AvatarAgentWorker.Running) { UnityEngine.Debug.LogWarning("[AvatarAgentWorker] Exit from outside a job ignored"); return; }
+            EditorApplication.Exit(exitCode); return;
+        }
         if (exited) return;
         exited = true; code = exitCode;
         if (held) Finish();
