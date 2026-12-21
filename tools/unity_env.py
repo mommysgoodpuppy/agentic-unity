@@ -47,6 +47,12 @@ def find_editor(project, override=None):
                      "Do not open the project with another version: that can upgrade it.")
 
 
+def editor_data(editor):
+    """The editor's Data folder, which holds Unity's own C# compiler and .NET runtime."""
+    editor = Path(editor)
+    return editor.parent.parent if sys.platform == "darwin" else editor.parent / "Data"
+
+
 def graphics_args():
     """Linux's default OpenGL editor misdraws avatar shaders (docs/gotchas.md); elsewhere keep Unity's default."""
     return ["-force-vulkan"] if sys.platform.startswith("linux") else []

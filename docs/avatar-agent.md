@@ -224,3 +224,35 @@ Otherwise a clone overwrites the avatar it was cloned from.
 Implement them as editor operations against a clone, with a recipe and a report, so they work both
 headless and live. Validate everything before applying, use one Undo group, and don't edit scene YAML
 to guess file IDs.
+
+## Fast headless runs
+
+Starting Unity for each step (`-executeMethod`) costs 10 to 40 s of project loading every time, plus about 9 s of
+domain reload whenever an editor script changed. Keep one editor warm instead and send it the work:
+
+```sh
+uv run tools/install_helpers.py PROJECT --kind avatar      # or --kind plain for a project without the VRChat SDK
+uv run tools/unity_worker.py PROJECT run my/Check.cs my/Helper.cs --call MyCheck.Run -- -out /tmp/x -scene Assets/A.unity
+```
+
+- `run` compiles the listed files with Unity's own compiler against everything the project has (about 1 s, then
+  cached) and loads the result into the warm editor. The files can live outside the project, so edits need no import
+  and no domain reload. They may redefine types the project also has; theirs win.
+- Before each `run` it imports what changed on disk (`sync`). Shader changes are picked up that way. Changed scripts
+  inside the project still cost a domain reload; keep scripts you iterate on outside it.
+- In the script: `AgentJob.Arg("-name")` reads the arguments after `--` (or Unity's command line when started the old
+  way), `AgentJob.Exit(code)` ends the job (never `EditorApplication.Exit`, which ends the worker), and
+  `AgentJob.Hold()` keeps the job open through play mode or async work until `Exit`. The symbol `AGENT_JOB` is defined,
+  so one file can serve both ways.
+- Each job starts from an empty scene with no undo history. Between stages of one job call `AgentJob.Clean()`.
+- A job that a domain reload interrupts (changed scripts, or play mode with domain reload on) fails at once instead of
+  hanging. Compile errors are reported, never old results.
+- The worker ends itself after 45 idle minutes. `unity_worker.py PROJECT stop` ends it now; do that before the owner
+  opens the project in the editor. Batch editors on other projects may run alongside.
+
+Measured on one avatar project (2026-12-21, Linux): a render job 8 s cold, 1.5 s warm; a lab test 50 s cold,
+12 s warm; build, check and play test of an avatar 69 s as one cold launch, about 45 s warm. Warm results were
+pixel-identical to cold ones.
+
+Slow runs on a busy machine: Unity may be running at a lower priority than a VR session, which is right while
+the owner plays, but makes runs 3 to 7 times slower. Check `uptime` and `ps` before blaming the tools.

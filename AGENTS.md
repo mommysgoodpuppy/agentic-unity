@@ -15,6 +15,8 @@ project lives here.
 - `unity/avatar/`, `unity/world/`: editor scripts, installed into a project by
   `tools/install_helpers.py`. Edit them here, not in the installed copy.
 - `tools/`: scripts that drive Unity. `unity_env.py` holds the shared editor lookup.
+- `unity/common/`: installed into every project. The warm worker (`AvatarAgentWorker.cs`, driven by `tools/unity_worker.py`)
+  and `AgentJob` live there; keep it free of VRChat SDK references so `--kind plain` projects compile.
 - `tools/updates.py` tells users when their checkout is behind or a project's installed helpers are stale;
   the main tools print its notices at start. `templates/AGENTS.md` tells project agents to run it.
 - `examples/`: worked examples of an agent modeling and shading from code. Not installed. Not re-run since

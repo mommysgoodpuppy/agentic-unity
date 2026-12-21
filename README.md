@@ -52,8 +52,10 @@ Tell your agent which you want, or let it ask:
   bit there" without a screenshot.
 - **Headless.** Unity closed, the agent does it all. Good for "fix X and reupload" while you're in VRChat.
   `tools/unity_worker.py` keeps a warm headless Unity process alive across `edit`, `optimize`, `upload`,
-  `refresh` and `invoke` jobs (and `unity_worker.py <project> edit <json>` applies common scene/material/component
-  edits in ~1 s without a domain reload). These builds aren't always 100% accurate, so if something seems off
+  `refresh`, `invoke` and `run` jobs (and `unity_worker.py <project> edit <json>` applies common scene/material/component
+  edits in ~1 s without a domain reload). **Agents: use it for every headless run.** A fresh Unity spends 10 to 40 s
+  loading the project before it does anything; `run` compiles your editor script outside the project and runs it in
+  the warm editor in about a second, with no import or domain reload. See [Fast headless runs](docs/avatar-agent.md#fast-headless-runs). These builds aren't always 100% accurate, so if something seems off
   in VRChat, build and publish from the editor to compare.
 
 ## Your first upload has to be by hand

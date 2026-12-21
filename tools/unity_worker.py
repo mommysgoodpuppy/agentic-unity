@@ -5,11 +5,21 @@ Usage:
     python3 unity_worker.py <project> start
     python3 unity_worker.py <project> status
     python3 unity_worker.py <project> stop
-    python3 unity_worker.py <project> refresh
+    python3 unity_worker.py <project> sync        import what changed on disk (reloads scripts only if scripts changed)
+    python3 unity_worker.py <project> refresh     the same, and always recompile
+    python3 unity_worker.py <project> run <file.cs> [more.cs ...] --call TypeName.Method [-- -name value ...]
     python3 unity_worker.py <project> upload <Assets/...unity> [--dry]
     python3 unity_worker.py <project> invoke <TypeName.MethodName> [--arg STR]
+
+`run` compiles the files outside the project against everything the project has, and runs the result in the
+warm editor: no import, no domain reload. The files may live anywhere and may define types the project also has
+(theirs win). They read the arguments after `--` with AgentJob.Arg("-name") and end with AgentJob.Exit(code),
+or just return. For play mode or async work call AgentJob.Hold() first. [InitializeOnLoad] is not run for them.
+
+The worker ends itself after 45 idle minutes; AGENTIC_UNITY_WORKER_IDLE_MINUTES changes that (0: never).
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -95,7 +105,8 @@ def ensure_started(project: Path, startup_timeout: float = 120.0) -> int:
             return res["pid"]
         raise RuntimeError(f"Existing worker (pid {workers}) failed ping: {res}")
 
-    others_projects = [e for e in unity_env.unity_editors() if e[1] != project]
+    # Batch editors on other projects run fine side by side; interactive ones can block one another.
+    others_projects = [e for e in unity_env.unity_editors() if e[1] != project and not e[2]]
     if others_projects and os.environ.get("AGENTIC_UNITY_ALLOW_OTHER_EDITORS") != "1":
         raise RuntimeError("Other Unity editors are running (" + "; ".join(f"pid {pid} {path}" for pid, path, _ in others_projects)
                            + "). Several editors can block one another; close them or set AGENTIC_UNITY_ALLOW_OTHER_EDITORS=1.")
@@ -122,7 +133,7 @@ def ensure_started(project: Path, startup_timeout: float = 120.0) -> int:
     proc = subprocess.Popen(
         [str(editor), "-batchmode", *unity_env.graphics_args(), "-projectPath", str(project),
          "-executeMethod", "AvatarAgentWorker.Start", "-logFile", str(log)],
-        env=display_env(),
+        env={"AGENTIC_UNITY_WORKER_IDLE_MINUTES": "45", **display_env()},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -132,7 +143,8 @@ def ensure_started(project: Path, startup_timeout: float = 120.0) -> int:
     status_path = wdir / "worker.json"
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"Warm Unity worker exited during startup (code {proc.returncode}); see {log}")
+            errors = sorted({line.strip() for line in log.read_text(errors="replace").splitlines() if ": error CS" in line}) if log.exists() else []
+            raise RuntimeError(f"Warm Unity worker exited during startup (code {proc.returncode}); see {log}" + "".join("\n" + e for e in errors[:20]))
         if status_path.exists():
             try:
                 st = json.loads(status_path.read_text())
@@ -166,7 +178,55 @@ def stop_worker(project: Path) -> bool:
     raise RuntimeError(f"Worker pid {workers} did not exit cleanly")
 
 
+def compile_sources(project: Path, sources, defines=()) -> Path:
+    """Compile files into Library/VRUnityAgent/run/<hash>.dll with Unity's own compiler and the project's references.
+    Unchanged sources reuse the earlier result; the compiler stays resident, so later compiles take well under a second."""
+    project = project.resolve()
+    responses = sorted((project / "Library/Bee/artifacts").glob("*/Assembly-CSharp-Editor.rsp"), key=lambda p: p.stat().st_mtime)
+    own = project / "Library/ScriptAssemblies/Assembly-CSharp-Editor.dll"
+    if not responses or not own.exists():
+        raise RuntimeError("No Assembly-CSharp-Editor in this project yet: install the helpers (install_helpers.py) and start the worker once.")
+    keep = ("-r:", "-define:", "-langversion:", "/nowarn:", "-nostdlib", "-unsafe", "/unsafe", "-nullable")
+    options = [line for line in responses[-1].read_text().splitlines() if line.startswith(keep)]
+    options += [f'-r:"{own}"', "-define:AGENT_JOB", *(f"-define:{d}" for d in defines), "-target:library", "-debug:portable", "-optimize+",
+                "-nologo", "-utf8output", "-preferreduilang:en-US", "-nowarn:0436", "-nowarn:0169", "-nowarn:0649", "-nowarn:1701", "-nowarn:1702"]
+    digest = hashlib.sha256("\n".join(options).encode() + str(own.stat().st_mtime_ns).encode())
+    # Reference assemblies are project-relative; a rebuilt one must not leave a stale result.
+    for line in options:
+        if line.startswith("-r:"):
+            ref = project / line[3:].strip('"')
+            if ref.is_relative_to(project) and ref.exists():
+                digest.update(str(ref.stat().st_mtime_ns).encode())
+    for source in sources:
+        text = source.read_bytes()
+        if b"EditorApplication.Exit(" in text:
+            raise RuntimeError(f"{source} calls EditorApplication.Exit, which would end the worker; use AgentJob.Exit (it also works without the worker).")
+        digest.update(str(source).encode() + b"\0" + text)
+    out = worker_dir(project) / "run" / f"Run_{digest.hexdigest()[:16]}.dll"
+    if out.exists():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for old in sorted(out.parent.glob("Run_*"), key=lambda p: p.stat().st_mtime)[:-40]:
+        old.unlink(missing_ok=True)
+    partial = out.with_suffix(".part.dll")
+    response = out.with_suffix(".rsp")
+    response.write_text("\n".join([*options, f'-out:"{partial}"', f'-pdb:"{out.with_suffix(".pdb")}"', *(f'"{s}"' for s in sources)]))
+    data = unity_env.editor_data(editor_for(project))
+    dotnet = data / "NetCoreRuntime" / ("dotnet.exe" if sys.platform == "win32" else "dotnet")
+    done = subprocess.run([str(dotnet), str(data / "DotNetSdkRoslyn/csc.dll"), "-shared", "-noconfig", f"@{response}"],
+                          cwd=project, capture_output=True, text=True)
+    if done.returncode != 0:
+        errors = [line for line in done.stdout.splitlines() if ": error " in line] or [done.stdout + done.stderr]
+        raise RuntimeError("Compile failed:\n" + "\n".join(errors[:30]))
+    os.replace(partial, out)
+    return out
+
+
 def main():
+    argv, job_args = sys.argv[1:], []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, job_args = argv[:cut], argv[cut + 1:]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("project", type=Path)
     sub = ap.add_subparsers(dest="action", required=True)
@@ -174,6 +234,14 @@ def main():
     sub.add_parser("status")
     sub.add_parser("stop")
     sub.add_parser("refresh")
+    sub.add_parser("sync")
+    p_run = sub.add_parser("run", help="compile files outside the project and run them in the warm editor")
+    p_run.add_argument("files", nargs="+", type=Path)
+    p_run.add_argument("--call", required=True, help="TypeName.Method (static, no parameters)")
+    p_run.add_argument("--define", action="append", default=[])
+    p_run.add_argument("--no-sync", action="store_true", help="skip importing changed assets first")
+    p_run.add_argument("--timeout", type=float, default=600.0)
+    p_run.add_argument("--log", default="", help="write every log line of the job to this file")
     p_up = sub.add_parser("upload")
     p_up.add_argument("scene")
     p_up.add_argument("--dry", action="store_true")
@@ -185,7 +253,7 @@ def main():
     p_edit = sub.add_parser("edit", help="run zero-domain-reload JSON scene/asset edits")
     p_edit.add_argument("spec", help="inline JSON string or path to a JSON file")
     p_edit.add_argument("--log", default="")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     project = args.project.resolve()
     if args.action == "start":
@@ -208,6 +276,35 @@ def main():
         print(json.dumps(res, indent=2))
         if not res.get("ok"):
             sys.exit(1)
+    elif args.action == "sync":
+        ensure_started(project)
+        res = submit(project, {"command": "sync"}, timeout=600.0)
+        print(f"({res.get('elapsedSec', 0):.1f}s)")
+        if not res.get("ok"):
+            raise SystemExit(res.get("error", "sync failed"))
+    elif args.action == "run":
+        t0 = time.monotonic()
+        try:
+            ensure_started(project)
+        except RuntimeError as error:
+            raise SystemExit(str(error))
+        started = time.monotonic()
+        if not args.no_sync:
+            submit(project, {"command": "sync"}, timeout=600.0)
+            submit(project, {"command": "ping"}, timeout=180.0)  # answered only after a compile and reload the sync may have caused
+        synced = time.monotonic()
+        try:
+            assembly = compile_sources(project, [f.resolve() for f in args.files], args.define)
+        except RuntimeError as error:
+            raise SystemExit(str(error))
+        compiled = time.monotonic()
+        res = submit(project, {"command": "run", "assembly": str(assembly), "target": args.call, "args": job_args,
+                               "logFile": str(Path(args.log).resolve()) if args.log else ""}, timeout=args.timeout)
+        for l in res.get("lines", []):
+            print(l)
+        print(f"(start {started - t0:.1f}s, sync {synced - started:.1f}s, compile {compiled - synced:.1f}s, job {res.get('elapsedSec', 0):.1f}s)")
+        if not res.get("ok"):
+            raise SystemExit(res.get("error", "job failed"))
     elif args.action == "upload":
         ensure_started(project)
         res = submit(project, {"command": "upload", "scenePath": args.scene, "dryRun": args.dry, "logFile": args.log}, timeout=900.0)

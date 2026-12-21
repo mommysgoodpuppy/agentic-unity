@@ -44,7 +44,9 @@ def stale_helpers(project):
     if not target.is_dir():
         return [], []
     differ, missing = [], []
-    for kind in ("avatar", "world"):
+    for kind in ("common", "avatar", "world"):
+        if not (REPO / "unity" / kind).is_dir():
+            continue
         sources = [p for p in (REPO / "unity" / kind).iterdir() if p.suffix in (".cs", ".shader")]
         installed = [p for p in sources if (target / p.name).exists()]
         if not installed:

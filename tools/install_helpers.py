@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Copy the editor helpers into a Unity project's Assets/VRUnityAgent/Editor.
 
-    uv run tools/install_helpers.py PROJECT --kind avatar|world [--dry-run]
+    uv run tools/install_helpers.py PROJECT --kind avatar|world|plain [--dry-run]
 
+`plain` installs only the warm worker (unity/common), for projects without a VRChat SDK such as shader labs.
 Only that folder is written. Existing .meta files are kept, so GUIDs stay stable across updates.
 Unity recompiles when it next refreshes; the helpers stay out of uploads because they are editor-only.
 """
@@ -19,6 +20,7 @@ REPO = Path(__file__).resolve().parent.parent
 REQUIRED = {
     "avatar": ["com.vrchat.avatars", "nadena.dev.modular-avatar"],
     "world": ["com.vrchat.worlds"],
+    "plain": [],
 }
 # Found at runtime, so the helpers compile without them (docs/dependencies.md).
 OPTIONAL = {
@@ -28,6 +30,7 @@ OPTIONAL = {
         "com.vrcfury.vrcfury": "add-fury-slider",
     },
     "world": {},
+    "plain": {},
 }
 
 
@@ -48,7 +51,7 @@ def main():
     if missing:
         raise SystemExit(f"The {args.kind} helpers need {', '.join(missing)}, which this project does not have. "
                          "Add them with ALCOM or VCC first; this tool does not change packages.")
-    source_dirs = [REPO / "unity" / args.kind]
+    source_dirs = [REPO / "unity/common"] + ([REPO / "unity" / args.kind] if args.kind != "plain" else [])
     env_dirs = [Path(p) for p in os.environ.get("AGENTIC_UNITY_EXTRA_DIRS", "").split(os.pathsep) if p.strip()]
     for extra in [*env_dirs, *args.extra_dir]:
         extra = extra.expanduser().resolve()
