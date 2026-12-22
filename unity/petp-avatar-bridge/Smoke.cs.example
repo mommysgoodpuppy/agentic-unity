@@ -1,0 +1,19 @@
+using UnityEngine;
+public class Smoke {
+ public static void Run(){
+ var root = new GameObject("Root");
+ var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+ go.transform.SetParent(root.transform);
+ go.transform.localPosition = new Vector3(1,2,3);
+ var mat = new Material(Shader.Find("lilToon"));
+ mat.mainTexture = Texture2D.whiteTexture;
+ go.GetComponent<Renderer>().sharedMaterial = mat;
+ mat.SetColor("_Color",new Color(0.5f,1,1,1));
+ var child = new GameObject("Skin"); child.transform.SetParent(root.transform);
+ var sk = child.AddComponent<SkinnedMeshRenderer>();
+ var mesh = Object.Instantiate(go.GetComponent<MeshFilter>().sharedMesh);
+ var delta = new Vector3[mesh.vertexCount]; delta[0] = Vector3.up;
+ mesh.AddBlendShapeFrame("Test",100,delta,null,null); sk.sharedMesh = mesh; sk.sharedMaterial = mat; sk.SetBlendShapeWeight(0,50);
+ PetpAvatarBridge.Export(root,"smoke.json");
+ }
+}

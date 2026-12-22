@@ -1,0 +1,56 @@
+using UnityEngine;
+using System.IO;
+
+// Disposable project only. Run via -executeMethod Reference.Run.
+public static class Reference
+{
+    public static void Run()
+    {
+        var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        var mat = new Material(Shader.Find("lilToon"));
+        go.GetComponent<Renderer>().sharedMaterial = mat;
+        var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+        tex.SetPixels(new[] { Color.red, Color.green, Color.blue, Color.white });
+        tex.Apply();
+        mat.mainTexture = tex;
+        mat.SetColor("_Color", new Color(.8f, .6f, .4f, 1));
+        mat.SetFloat("_AsUnlit", 1);
+        mat.SetFloat("_UseEmission", 1);
+        mat.SetColor("_EmissionColor", new Color(.08f, .04f, .12f, 1));
+        var cam = new GameObject("Reference").AddComponent<Camera>();
+        cam.transform.position = new Vector3(0, 0, -2);
+        cam.orthographic = true;
+        cam.orthographicSize = .625f;
+        cam.clearFlags = CameraClearFlags.SolidColor;
+        cam.backgroundColor = Color.black;
+        cam.targetTexture = new RenderTexture(160, 160, 24);
+        Capture("emission", cam, go, mat);
+        mat.SetFloat("_UseEmission", 0);
+        mat.SetColor("_Color", new Color(.3f, .85f, .65f, 1));
+        mat.mainTextureScale = new Vector2(2, 1);
+        mat.mainTextureOffset = new Vector2(.25f, .125f);
+        Capture("tiled", cam, go, mat);
+        mat.SetFloat("_AsUnlit", 0);
+        RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+        RenderSettings.ambientLight = Color.black;
+        var light = new GameObject("Key").AddComponent<Light>();
+        light.type = LightType.Directional;
+        light.color = Color.white;
+        light.intensity = .65f;
+        RenderSettings.sun = light;
+        Capture("lit", cam, go, mat);
+    }
+
+    static void Capture(string dir, Camera cam, GameObject go, Material mat)
+    {
+        Directory.CreateDirectory(dir);
+        cam.Render();
+        RenderTexture.active = cam.targetTexture;
+        var image = new Texture2D(160, 160, TextureFormat.RGB24, false);
+        image.ReadPixels(new Rect(0, 0, 160, 160), 0, 0);
+        RenderTexture.active = null;
+        File.WriteAllBytes(dir + "/reference.png", image.EncodeToPNG());
+        PetpAvatarBridge.Export(go, dir + "/quad.json");
+        PetpShaderBridge.Export(mat, 0, dir + "/program.json", "DIRECTIONAL");
+    }
+}
