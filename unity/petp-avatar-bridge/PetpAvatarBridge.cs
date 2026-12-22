@@ -31,7 +31,9 @@ public static class PetpAvatarBridge
         public PetpGpuBridge.EnvironmentData environment;
     }
     [Serializable] class PhysBoneData {
-        public string name, path;
+        public string name, path; // of the bone it starts from
+        public string component; // path of the object it sits on, which animations address
+        public bool enabled = true;
         public int rootBone = -1;
         public int[] ignoreBones;
         public int[] colliders;
@@ -506,6 +508,8 @@ public static class PetpAvatarBridge
             data.physBones.Add(new PhysBoneData {
                 name = rootTr.name,
                 path = AnimationUtility.CalculateTransformPath(rootTr, root.transform),
+                component = AnimationUtility.CalculateTransformPath(comp.transform, root.transform),
+                enabled = !(comp is Behaviour own) || own.enabled,
                 rootBone = RegisterBone(rootTr),
                 ignoreBones = ignores.ToArray(),
                 colliders = cols.ToArray(),
