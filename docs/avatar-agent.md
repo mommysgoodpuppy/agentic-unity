@@ -191,12 +191,37 @@ VRChat client. Compare before and after on one machine. Don't read the numbers a
 | `scene-view` recipe | Exactly what the user's Scene view shows, plus camera pose and selection | Open |
 | `AvatarAgentCrossSection.Export` + `tools/plot_avatar_sections.py` | Nine slices near an anchor bone, through the posed meshes, with crossings marked: proof of clipping or clearance that a render can't give. Use `-renderers` to compare a few meshes, and `-anchor` for the area you care about | Closed |
 | Tools > Avatar Agent > Cross Section | The same as a live window, with the plane drawn in the Scene view, and optional clipping. An optional "Compare with" object (say, an outfit before fitting) is sliced relative to its placement when chosen (its "home") and drawn in orange, so moving it afterwards shows as an offset ("Reset compare home" re-zeroes), and the same root-relative plane cuts both side by side, in the slice view and with Scene-view clipping (the clip shader switches to a second plane past the midpoint between them). "Align compare to avatar root" overlays them instead. One colour per target, or per mesh as an option. Scroll zooms the slice preview about the cursor, dragging pans, double-click resets. Renderer filters accept names or path prefixes. `AvatarCrossSectionWindow.OpenWith` opens it preset | Open |
-| `AvatarAgentFirstPerson.Render` | Approximately what the wearer sees, on a built copy | Closed |
+| `AvatarAgentFirstPerson.Render` | Approximately what the wearer sees, on a built copy. `-back 0,2,4,6` compares view positions further back (see below) | Closed |
+| Tools > Avatar Agent > Head Props | The wearer's view of the avatar in the scene, following along while you move something on the head (see below) | Open |
 | `AgentNormalDebug.shader` | World normals (or tangents, with `_ShowTangent`) as colour. Assign it through a material with `closeup` to find seams and bad normals | Either |
 | `optimize_avatar.py` renders and `compare_optimized.py` | Source and variant in 15 poses, with differences flagged | Closed |
 
 Ask before taking a screenshot of the desktop: it captures everything else on screen, and these usually make
 it unnecessary.
+
+## Things on the head, and the view position
+
+VRChat hides the head and everything under it from the wearer. A `VRCHeadChop` entry brings single parts back.
+
+**Tools > Avatar Agent > Head Props** (`AvatarAgentHeadProp.cs`): drop a prefab or scene object in, "Put on head", move it in the
+Scene view and watch the wearer's view. Everything on the head is listed with a tick: seen by the wearer or not. All entries share
+one component on "First Person Props", as VRChat allows 16 components of 32 entries. Headless, for an agent (nothing is
+saved without `-save 1`):
+
+```sh
+uv run tools/unity_worker.py PROJECT run unity/avatar/AvatarAgentFirstPerson.cs unity/avatar/AvatarAgentHeadProp.cs \
+  --call AvatarAgentHeadProp.Headless -- -avatarScene Assets/A.unity -prop "Assets/Bow.prefab" -position 0,1.4,0.1 -visible 1 -out /tmp/view.png
+```
+
+- A mesh skinned to the avatar's own head bone can't be kept this way; the tool warns. Modular Avatar's Visible Head Accessory
+  splits such meshes.
+- The preview shows the unbuilt avatar, toggles as they stand in the scene.
+
+**View position:** in VRChat it is where the wearer's eyes are, often set at the surface of the face or in front of it. Hands near the face are
+then beside or behind the camera. `AvatarAgentFirstPerson.Render ... -fovH 108 -fovV 96 -back 0,2,4,6` prints how much of a hand
+on the nose, forehead, cheek, temple and so on is in view for each step back in centimetres, with the headset's total field of view, and writes a picture
+of each. The price of moving it back: the avatar's face lies that much further in front of the wearer's own, so touching your own face is off by as much.
+Try the result in a headset before settling on it. The Head Props window has the same as a slider.
 
 ## Upload
 

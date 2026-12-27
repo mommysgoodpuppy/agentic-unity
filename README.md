@@ -113,6 +113,10 @@ an agent can update it, if you allow that.
   headless through a test method). `snapshots.py` list, checkpoint, diff, open and clean, and `prune_generated.py
   --archive`, ran against the same project. Slot keeping and the hand-edit refusal have unit tests only, and
   `checkpoint` hasn't been run in an open editor yet.
+- **Head props and view position (27 December 2026),** on a real avatar project through the warm worker: an object put on the head was hidden without an
+  entry, drawn with one and hidden again; the preview followed it in about 7 ms a step after one copy of the avatar (3.5 s); `-back` on a built copy.
+  The window compiles but nobody has clicked through it, and nothing has been compared with the VRChat client. Before this date
+  `AvatarAgentFirstPerson`'s `head-shrunk.png` could still show the head, and drew kept parts at the neck.
 - **Windows and macOS are untested.** The editor lookup handles them, and on those systems the Linux-only
   `-force-vulkan` is left out. `vrchat_local_test.py`, `copy_unity_project.py` and save snapshots are
   Linux/macOS-minded (Steam and Proton paths, `findmnt`, `/bin/sh`).
