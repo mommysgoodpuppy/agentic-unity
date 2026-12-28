@@ -55,6 +55,10 @@ Things that cost real time. Have your agent read this before its first session o
   in the off state, even if the toggle defaults to on. A target saved in the switched state never changes. `add-toggle`
   does this for you. `AvatarAgentVerify` reads the built result, but can't judge a target whose mesh an optimizer merged,
   and doesn't run the animator, so test toggles in VRChat too.
+- **Play mode can hide a fault that the upload has.** VRCFury adds an object to play mode, `_SpsGreenScreenFix`, that repairs
+  render textures SPS writes over. Uploaded avatars don't have it. Switch it off when you test cameras or render textures.
+- **A menu page holds 8 controls.** Modular Avatar moves the rest to a page called "More", in the order of the
+  menu installers in the hierarchy. Move an object up to bring its menu to the first page.
 - **Saved parameters.** VRCFury's and vendors' toggles may reset across worlds. `AvatarAgentSaved.Report`
   lists it.
 - **Rig tools adjust bones continuously in edit mode,** so whole-hierarchy rotation snapshots can change
