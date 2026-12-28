@@ -208,7 +208,9 @@ def main():
                    help="after decimate, bake simplified meshes into BakedMeshes/ and remove the runtime simplifier; "
                         "the result is cached and reused while the avatar's meshes and settings are unchanged "
                         "(default: on for plugin decimators, which are slow, off for stock Meshia)")
-    g.add_argument("--no-mesh", dest="no_mesh", action=argparse.BooleanOptionalAction,
+    # not BooleanOptionalAction: Python 3.14 refuses names that start with --no-
+    g.add_argument("--mesh", dest="no_mesh", action="store_false", default=None, help="undo a saved --no-mesh")
+    g.add_argument("--no-mesh", dest="no_mesh", action="store_true", default=None,
                    help="skip probe, PhysBone merging, decimation and baking: a variant for texture work only")
     ap.add_argument("--slot-from", default="", metavar="SCENE",
                     help="once, to move an older variant's upload slot (blueprint ID) to this one; later runs keep it")
