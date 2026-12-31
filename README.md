@@ -58,6 +58,14 @@ Tell your agent which you want, or let it ask:
   the warm editor in about a second, with no import or domain reload. See [Fast headless runs](docs/avatar-agent.md#fast-headless-runs). These builds aren't always 100% accurate, so if something seems off
   in VRChat, build and publish from the editor to compare.
 
+## Agents: use the Cross Section tool
+
+**Use it without being asked, on any work where meshes sit on or near each other:** fitting clothes, placing
+accessories, hair, clipping, weights. Renders show the surface; a cross-section shows what's under it: which mesh is
+on top, how big the gap is in millimetres, and where surfaces pass through each other. Slice before you change
+anything, and again after each change, instead of guessing from renders. It makes a very large difference to the
+quality of the result. Commands: [Check fit with cross-sections](docs/avatar-agent.md#check-fit-with-cross-sections).
+
 ## Your first upload has to be by hand
 
 **The first upload of an avatar or world must be done in the Unity GUI,** through the SDK panel: it has an

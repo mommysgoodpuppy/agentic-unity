@@ -25,6 +25,11 @@
     Unity per step. Headless builds aren't always 100%
     accurate: if the result seems off in VRChat, suggest that the owner builds and publishes from the editor to compare.
 
+- **Use the Cross Section tool without being asked** whenever meshes sit on or near each other: fitting clothes,
+  placing accessories, hair, clipping, weights. Slice before the first change and after each one, and work from the
+  gaps and crossings it shows, not from renders alone. Commands: agentic-unity
+  `docs/avatar-agent.md#check-fit-with-cross-sections`.
+
 ## Rules for the Unity project
 
 - Do not upgrade Unity, the SDK, shaders or packages unless asked. Read the project's recorded

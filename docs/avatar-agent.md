@@ -199,6 +199,37 @@ VRChat client. Compare before and after on one machine. Don't read the numbers a
 Ask before taking a screenshot of the desktop: it captures everything else on screen, and these usually make
 it unnecessary.
 
+## Check fit with cross-sections
+
+Do this without being asked whenever meshes sit on or near each other. Slice before the first change, to see the real
+problem, and after each change, to see whether it helped. Look at the plot as well as the crossing counts.
+
+With Unity closed on the project:
+
+```sh
+Unity -batchmode -force-vulkan -projectPath PROJECT -executeMethod AvatarAgentCrossSection.Export \
+  -avatarScene Assets/VRUnityGenerated/Draft.unity -out /tmp/before.json -renderers Body,Shirt -anchor Chest -logFile /tmp/section.log
+uv run tools/plot_avatar_sections.py /tmp/before.json /tmp/before.png --pair Body:Shirt
+```
+
+`Export` can't be called through the warm worker, because it ends the editor. For repeated checks there, call
+`AvatarAgentCrossSection.Capture(avatar, renderers, anchor)` from your own `run` script and write the result with
+`JsonUtility.ToJson`.
+
+With Unity open, write this to `Library/VRUnityAgent/CrossSections/request.json` in the project, then plot the
+`before.json` that appears beside it (errors go to `error.txt`). Use a new label each time:
+
+```json
+{"command":"capture","label":"before","renderers":["Body","Shirt"],"anchor":"Chest"}
+```
+
+- `-anchor` is a Unity humanoid bone name (`Head` if left out). The nine slices are fixed: X at 0 and ±4 cm, Z at 0
+  and ±5 cm, and Y at 5, 10 and 15 cm above the bone. Pick the bone nearest the problem, and for the Y slices one below it.
+- It slices active skinned meshes in the scene's current pose. Plain `MeshRenderer` objects are left out, and a
+  crossing that only happens in another pose won't show.
+- No crossings isn't proof on its own: a mesh can be entirely inside another, or cross between two slices. Check the
+  order of the lines in the plot.
+
 ## Things on the head, and the view position
 
 VRChat hides the head and everything under it from the wearer. A `VRCHeadChop` entry brings single parts back.
