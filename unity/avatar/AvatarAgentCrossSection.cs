@@ -1,11 +1,14 @@
 // Slice the avatar's actual posed meshes, to see clipping and fit that a render hides. Read-only.
-// Headless, with the project closed (then plot it with tools/plot_avatar_sections.py):
-//   Unity -batchmode -force-vulkan -projectPath <proj> -executeMethod AvatarAgentCrossSection.Export \
-//     -avatarScene Assets/....unity -out <file.json> [-renderers Hat,Hair,Body] [-anchor Head] -logFile <log>
-// Renderers are matched by name or by path from the avatar root; without -renderers, every active skinned
-// mesh is sliced. Coordinates are metres from the -anchor humanoid bone, on the avatar's axes.
+// Headless, with the project closed, from the agentic-unity folder (then plot it with tools/plot_avatar_sections.py):
+//   uv run tools/unity_worker.py <proj> run unity/avatar/AvatarAgentCrossSection.cs unity/avatar/AvatarMeshGeometry.cs \
+//     --call AvatarAgentCrossSection.Export -- -avatarScene Assets/....unity -out <file.json> \
+//     [-renderers Hat,Hair,Body] [-hidden Coat] [-anchor Head]
+// It also runs in a fresh Unity with -executeMethod AvatarAgentCrossSection.Export and the same arguments.
+// Renderers are matched by name or by path from the avatar root; without -renderers, every active mesh is taken.
+// -hidden adds renderers that are switched off, such as clothes behind a menu toggle.
+// Coordinates are metres from the -anchor humanoid bone, on the avatar's axes.
 // Live: Tools > Avatar Agent > Cross Section, or write Library/VRUnityAgent/CrossSections/request.json:
-//   {"command":"capture","label":"name","renderers":["Hat"],"anchor":"Head"}   a snapshot to <label>.json
+//   {"command":"capture","label":"name","renderers":["Hat"],"hidden":["Coat"],"anchor":"Head"}   a snapshot to <label>.json
 //   {"command":"open"}                                                         also opens the window
 //   {"command":"capture-view","label":"name","axis":0,"planeOffset":0,"clip":true}   a render to <label>-render.png
 // Results and errors go to that folder (last-result.txt, error.txt).
@@ -27,9 +30,9 @@ public static class AvatarAgentCrossSection
     [Serializable] public class Layer { public string label; public Color color; public bool compare; public Segment[] segments; }
     [Serializable] public class Section { public string label; public int axis; public float offset; public Layer[] layers; }
     [Serializable] public class Snapshot { public Vector3 headOrigin; public Sample[] meshes; public Section[] sections; }
-    [Serializable] class Request { public string command,label; public int axis; public float planeOffset; public bool clip; public string anchor; public string[] renderers; }
+    [Serializable] class Request { public string command,label; public int axis; public float planeOffset; public bool clip; public string anchor; public string[] renderers,hidden; }
     public static string Work => Path.GetFullPath(Path.Combine(Application.dataPath,"../Library/VRUnityAgent/CrossSections"));
-    static AvatarAgentCrossSection() { EditorApplication.update += Poll; }
+    static AvatarAgentCrossSection() { if(!Application.isBatchMode)EditorApplication.update += Poll; }
     static void Poll()
     {
         if(EditorApplication.isCompiling||EditorApplication.isUpdating||EditorApplication.isPlaying)return;
@@ -41,12 +44,13 @@ public static class AvatarAgentCrossSection
             else
             {
                 Directory.CreateDirectory(Work);
-                var data=Capture(Avatar(),input.renderers,input.anchor);
+                var avatar=Avatar();CheckNames(avatar,input.renderers,input.hidden);
+                var data=Capture(avatar,input.renderers,input.anchor,hidden:input.hidden);
                 string label=string.IsNullOrEmpty(input.label)?"sections":input.label;
                 if(label.IndexOfAny(Path.GetInvalidFileNameChars())>=0||label.Contains(".."))throw new Exception("Invalid label");
                 string output=Path.Combine(Work,label+".json");
                 if(File.Exists(output))throw new IOException("Snapshot exists: "+output);
-                File.WriteAllText(output,JsonUtility.ToJson(data));
+                File.WriteAllText(output,ToJson(data));
                 if(input.command=="open")AvatarCrossSectionWindow.Open();
                 File.WriteAllText(Path.Combine(Work,"last-result.txt"),output);
             }
@@ -59,22 +63,70 @@ public static class AvatarAgentCrossSection
         if(selected&&selected.gameObject.scene.IsValid())return selected.gameObject;
         return SceneManager.GetActiveScene().GetRootGameObjects().SelectMany(g=>g.GetComponentsInChildren<VRCAvatarDescriptor>(true)).Single().gameObject;
     }
-    static string Arg(string name){var a=Environment.GetCommandLineArgs();int i=Array.IndexOf(a,name);return i>=0&&i+1<a.Length?a[i+1]:null;}
+    // By hand: JsonUtility silently leaves out these types when the worker has compiled this file outside the project.
+    public static string ToJson(Snapshot data)
+    {
+        var text=new System.Text.StringBuilder();var culture=System.Globalization.CultureInfo.InvariantCulture;
+        string N(float v)=>float.IsNaN(v)||float.IsInfinity(v)?throw new Exception("A mesh has a position that is not a number"):v.ToString("R",culture);
+        string S(string v)=>"\""+string.Concat((v??"").Select(c=>c=='"'||c=='\\'?"\\"+c:c<' '?"\\u"+((int)c).ToString("x4"):c.ToString()))+"\"";
+        string V3(Vector3 v)=>"{\"x\":"+N(v.x)+",\"y\":"+N(v.y)+",\"z\":"+N(v.z)+"}";
+        string V2(Vector2 v)=>"{\"x\":"+N(v.x)+",\"y\":"+N(v.y)+"}";
+        string C(Color c)=>"{\"r\":"+N(c.r)+",\"g\":"+N(c.g)+",\"b\":"+N(c.b)+",\"a\":"+N(c.a)+"}";
+        string B(bool v)=>v?"true":"false";
+        void List<T>(IEnumerable<T> items,Action<T> write){text.Append('[');bool first=true;foreach(var item in items){if(!first)text.Append(',');first=false;write(item);}text.Append(']');}
+        text.Append("{\"headOrigin\":").Append(V3(data.headOrigin)).Append(",\"meshes\":");
+        List(data.meshes,m=>
+        {
+            text.Append("{\"label\":").Append(S(m.label)).Append(",\"path\":").Append(S(m.path)).Append(",\"color\":").Append(C(m.color)).Append(",\"compare\":").Append(B(m.compare)).Append(",\"vertices\":");
+            List(m.vertices,v=>text.Append(V3(v)));text.Append(",\"triangles\":");List(m.triangles,i=>text.Append(i));text.Append('}');
+        });
+        text.Append(",\"sections\":");
+        List(data.sections,s=>
+        {
+            text.Append("{\"label\":").Append(S(s.label)).Append(",\"axis\":").Append(s.axis).Append(",\"offset\":").Append(N(s.offset)).Append(",\"layers\":");
+            List(s.layers,l=>
+            {
+                text.Append("{\"label\":").Append(S(l.label)).Append(",\"color\":").Append(C(l.color)).Append(",\"compare\":").Append(B(l.compare)).Append(",\"segments\":");
+                List(l.segments,e=>text.Append("{\"a\":").Append(V2(e.a)).Append(",\"b\":").Append(V2(e.b)).Append('}'));text.Append('}');
+            });
+            text.Append('}');
+        });
+        return text.Append('}').ToString();
+    }
+    static string[] Names(string[] names) => (names??new string[0]).Select(n=>n.Trim()).Where(n=>n.Length>0).ToArray();
+    static bool Matches(Renderer renderer,string path,string[] names) => names.Contains(renderer.name)||names.Any(n=>path==n||path.StartsWith(n+"/"));
+    static bool Visible(Renderer renderer) => renderer.enabled&&renderer.gameObject.activeInHierarchy;
+    static Mesh MeshOf(Renderer renderer) => renderer is SkinnedMeshRenderer s?s.sharedMesh:renderer is MeshRenderer&&renderer.TryGetComponent<MeshFilter>(out var filter)?filter.sharedMesh:null;
+    // A misspelt or switched-off renderer would otherwise just be missing from the picture.
+    static void CheckNames(GameObject avatar,string[] renderers,string[] hidden)
+    {
+        var all=avatar.GetComponentsInChildren<Renderer>(true).Where(r=>MeshOf(r)).Select(r=>(r,path:AnimationUtility.CalculateTransformPath(r.transform,avatar.transform))).ToArray();
+        var off=Names(hidden);
+        foreach(var name in Names(renderers).Concat(off).Distinct())
+        {
+            var found=all.Where(x=>Matches(x.r,x.path,new[]{name})).ToArray();
+            if(found.Length==0)throw new Exception("No mesh renderer named "+name+". There are: "+string.Join(", ",all.Select(x=>x.path)));
+            if(!off.Contains(name)&&!found.Any(x=>Visible(x.r)))throw new Exception(name+" is switched off. Name it in hidden to include it.");
+        }
+    }
+    static int[] Triangles(Mesh mesh) => Enumerable.Range(0,mesh.subMeshCount).Where(i=>mesh.GetTopology(i)==MeshTopology.Triangles).SelectMany(i=>mesh.GetIndices(i)).ToArray();
     public static void Export()
     {
         int code=0;
         try
         {
-            string output=Arg("-out")??throw new ArgumentException("Pass -out file.json");
-            var scene=EditorSceneManager.OpenScene(Arg("-avatarScene")??throw new ArgumentException("Pass -avatarScene"),OpenSceneMode.Single);
+            string output=AgentJob.Arg("-out")??throw new ArgumentException("Pass -out file.json");
+            var scene=EditorSceneManager.OpenScene(AgentJob.Arg("-avatarScene")??throw new ArgumentException("Pass -avatarScene"),OpenSceneMode.Single);
             var avatar=scene.GetRootGameObjects().SelectMany(g=>g.GetComponentsInChildren<VRCAvatarDescriptor>(true)).Single().gameObject;
-            var data=Capture(avatar,Arg("-renderers")?.Split(','),Arg("-anchor"));
+            var renderers=AgentJob.Arg("-renderers")?.Split(',');var hidden=AgentJob.Arg("-hidden")?.Split(',');
+            CheckNames(avatar,renderers,hidden);
+            var data=Capture(avatar,renderers,AgentJob.Arg("-anchor"),hidden:hidden);
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output)));
-            File.WriteAllText(output,JsonUtility.ToJson(data));
+            File.WriteAllText(output,ToJson(data));
             Debug.Log($"[AvatarAgentCrossSection] wrote {output}: {string.Join(", ",data.meshes.Select(m=>m.label))}");
         }
         catch(Exception e){Debug.LogException(e);code=1;}
-        EditorApplication.Exit(code);
+        AgentJob.Exit(code);
     }
     static readonly Color[] Palette={new Color(.2f,.85f,1),new Color(1,.25f,.65f),new Color(1,.8f,.2f),new Color(.45f,.95f,.45f),new Color(1,.45f,.1f),new Color(.7f,.55f,1),new Color(1,1,1),new Color(.6f,.75f,.3f)};
     public static readonly Color AvatarColor=new Color(.2f,.85f,1),CompareColor=new Color(1,.55f,.1f);
@@ -82,7 +134,7 @@ public static class AvatarAgentCrossSection
     // its position/rotation when chosen), so the same root-relative plane cuts both wherever they stand, and moving
     // the compare object afterwards shows up as an offset. One colour per target unless colourPerMesh.
     // Objects without a humanoid Animator use their renderer bounds centre as the origin.
-    public static Snapshot Capture(GameObject avatar,string[] renderers=null,string anchor=null,GameObject compare=null,bool colourPerMesh=false,Matrix4x4? compareHome=null)
+    public static Snapshot Capture(GameObject avatar,string[] renderers=null,string anchor=null,GameObject compare=null,bool colourPerMesh=false,Matrix4x4? compareHome=null,string[] hidden=null)
     {
         var boneName=string.IsNullOrEmpty(anchor)?HumanBodyBones.Head:(HumanBodyBones)Enum.Parse(typeof(HumanBodyBones),anchor);
         var animator=avatar.GetComponent<Animator>();
@@ -91,22 +143,27 @@ public static class AvatarAgentCrossSection
         Vector3 origin;
         if(bone)origin=avatar.transform.InverseTransformPoint(bone.position);
         else{var rs=avatar.GetComponentsInChildren<Renderer>();if(rs.Length==0)throw new Exception("No renderers under "+avatar.name);var b=rs[0].bounds;foreach(var r in rs)b.Encapsulate(r.bounds);origin=avatar.transform.InverseTransformPoint(b.center);}
-        var wanted=renderers?.Select(r=>r.Trim()).Where(r=>r.Length>0).ToArray();
-        if(wanted?.Length==0)wanted=null;
+        var wanted=Names(renderers);if(wanted.Length==0)wanted=null;
+        var off=Names(hidden);
         var samples=new List<Sample>();
         void Add(GameObject root,bool isCompare)
         {
             var inverse=isCompare?(compareHome??Matrix4x4.TRS(root.transform.position,root.transform.rotation,Vector3.one)).inverse:avatar.transform.worldToLocalMatrix;
-            foreach(var renderer in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            foreach(var renderer in root.GetComponentsInChildren<Renderer>(true))
             {
-                if(!renderer.enabled||!renderer.gameObject.activeInHierarchy||renderer.sharedMesh==null)continue;
+                var mesh=MeshOf(renderer);if(!mesh)continue;
                 string path=AnimationUtility.CalculateTransformPath(renderer.transform,root.transform);
-                if(!isCompare&&wanted!=null&&!wanted.Contains(renderer.name)&&!wanted.Any(w=>path==w||path.StartsWith(w+"/")))continue;
-                samples.Add(new Sample{label=(isCompare?"[compare] ":"")+renderer.name,path=path,compare=isCompare,color=colourPerMesh?Palette[samples.Count%Palette.Length]:isCompare?CompareColor:AvatarColor,vertices=AvatarMeshGeometry.WorldVertices(renderer).Select(v=>inverse.MultiplyPoint3x4(v)-origin).ToArray(),triangles=renderer.sharedMesh.triangles});
+                bool named=!isCompare&&Matches(renderer,path,off);
+                if(!named&&(!Visible(renderer)||!isCompare&&wanted!=null&&!Matches(renderer,path,wanted)))continue;
+                var triangles=Triangles(mesh);if(triangles.Length==0)continue;
+                var world=renderer is SkinnedMeshRenderer skin?AvatarMeshGeometry.WorldVertices(skin):mesh.vertices.Select(renderer.transform.TransformPoint).ToArray();
+                if(!(renderer is SkinnedMeshRenderer)&&renderer.transform.localToWorldMatrix.determinant<0)Array.Reverse(triangles); // mirrored: keep the outside out
+                if(world.Length==0){Debug.LogWarning("Mesh can't be read, left out: "+path);continue;}
+                samples.Add(new Sample{label=(isCompare?"[compare] ":"")+renderer.name,path=path,compare=isCompare,color=colourPerMesh?Palette[samples.Count%Palette.Length]:isCompare?CompareColor:AvatarColor,vertices=world.Select(v=>inverse.MultiplyPoint3x4(v)-origin).ToArray(),triangles=triangles});
             }
         }
         Add(avatar,false);if(compare&&compare!=avatar)Add(compare,true);
-        if(samples.Count==0)throw new Exception(wanted==null?"No active skinned meshes":"No active skinned mesh matches: "+string.Join(", ",wanted));
+        if(samples.Count==0)throw new Exception(wanted==null?"No active meshes":"No active mesh matches: "+string.Join(", ",wanted));
         var specs=new[]{(0,0f),(0,-.04f),(0,.04f),(2,0f),(2,-.05f),(2,.05f),(1,.05f),(1,.10f),(1,.15f)};
         return new Snapshot{headOrigin=origin,meshes=samples.ToArray(),sections=specs.Select(s=>MakeSection(samples.ToArray(),s.Item1,s.Item2)).ToArray()};
     }
@@ -146,7 +203,7 @@ public class AvatarCrossSectionWindow:EditorWindow
     float zoom=1;Vector2 pan;
     bool showLegend,colourPerMesh;Vector2 legendScroll;Vector3 homePos;Quaternion homeRot=Quaternion.identity;
     void ResetHome(){if(compare){homePos=compare.transform.position;homeRot=compare.transform.rotation;}}
-    int axis;float offset;bool sceneOverlay=true,clipScene;string renderers="";
+    int axis;float offset;bool sceneOverlay=true,clipScene;string renderers="",hidden="";
     double nextRefresh;string lastRefreshError;
     [MenuItem("Tools/Avatar Agent/Cross Section")]
     public static void Open(){var win=GetWindow<AvatarCrossSectionWindow>("Mesh Cross Section");win.minSize=new Vector2(500,560);win.avatar=AvatarAgentCrossSection.Avatar();win.Refresh();win.Show();}
@@ -226,12 +283,13 @@ public class AvatarCrossSectionWindow:EditorWindow
         catch(Exception e){if(e.Message!=lastRefreshError)Debug.LogWarning("Cross-section refresh: "+e.Message);lastRefreshError=e.Message;}
     }
     void OnDisable(){SceneView.duringSceneGui-=DrawScene;EditorApplication.update-=RefreshLive;SetClipShader(null,null);}
-    void Refresh(){if(!avatar)return;snapshot=AvatarAgentCrossSection.Capture(avatar,renderers.Split(','),null,compare,colourPerMesh,compare?Matrix4x4.TRS(homePos,homeRot,Vector3.one):(Matrix4x4?)null);Rebuild();}
+    void Refresh(){if(!avatar)return;snapshot=AvatarAgentCrossSection.Capture(avatar,renderers.Split(','),null,compare,colourPerMesh,compare?Matrix4x4.TRS(homePos,homeRot,Vector3.one):(Matrix4x4?)null,hidden.Split(','));Rebuild();}
     void Rebuild(){if(snapshot!=null)section=AvatarAgentCrossSection.MakeSection(snapshot.meshes,axis,offset);Repaint();SceneView.RepaintAll();}
     void OnGUI()
     {
         EditorGUILayout.LabelField("Actual baked geometry · coordinates relative to Head",EditorStyles.boldLabel);
         renderers=EditorGUILayout.TextField("Renderers (names or paths, comma separated; empty = all)",renderers);
+        hidden=EditorGUILayout.TextField("Hidden renderers to include (names or paths)",hidden);
         var next=(GameObject)EditorGUILayout.ObjectField("Avatar",avatar,typeof(GameObject),true);
         if(next!=avatar){avatar=next;Refresh();}
         var nextCompare=(GameObject)EditorGUILayout.ObjectField("Compare with (optional, orange)",compare,typeof(GameObject),true);
@@ -257,7 +315,7 @@ public class AvatarCrossSectionWindow:EditorWindow
         if(GUILayout.Button("Export snapshot"))
         {
             Directory.CreateDirectory(AvatarAgentCrossSection.Work);
-            File.WriteAllText(Path.Combine(AvatarAgentCrossSection.Work,"manual-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".json"),JsonUtility.ToJson(snapshot));
+            File.WriteAllText(Path.Combine(AvatarAgentCrossSection.Work,"manual-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".json"),AvatarAgentCrossSection.ToJson(snapshot));
         }
         EditorGUILayout.EndHorizontal();
         if(section==null)return;

@@ -125,6 +125,9 @@ an agent can update it, if you allow that.
   entry, drawn with one and hidden again; the preview followed it in about 7 ms a step after one copy of the avatar (3.5 s); `-back` on a built copy.
   The window compiles but nobody has clicked through it, and nothing has been compared with the VRChat client. Before this date
   `AvatarAgentFirstPerson`'s `head-shrunk.png` could still show the head, and drew kept parts at the neck.
+- **Cross-section export and plot (31 December 2026),** through the warm worker on a real avatar with clothes: own slices, a
+  switched-off hat, extra points and `--depth`. The plot's slices match Unity's own to under 0.001 mm. The Cross Section window's
+  new hidden-renderers field, the open-editor request and a fresh Unity (`-executeMethod`) haven't been run since this change.
 - **Windows and macOS are untested.** The editor lookup handles them, and on those systems the Linux-only
   `-force-vulkan` is left out. `vrchat_local_test.py`, `copy_unity_project.py` and save snapshots are
   Linux/macOS-minded (Steam and Proton paths, `findmnt`, `/bin/sh`).

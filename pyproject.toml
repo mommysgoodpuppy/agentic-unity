@@ -9,7 +9,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "numpy",     # compare_optimized.py, optimize_avatar.py, audit_base_mesh_uv.py, plot_avatar_sections.py
     "pillow",    # compare_optimized.py, optimize_avatar.py
-    "scipy",     # audit_base_mesh_uv.py
+    "scipy",     # audit_base_mesh_uv.py, plot_avatar_sections.py
 ]
 
 [tool.uv]

@@ -189,7 +189,7 @@ VRChat client. Compare before and after on one machine. Don't read the numbers a
 | --- | --- | --- |
 | `preview`, `closeup` recipes | Authoring state, from chosen angles (no build applied) | Either |
 | `scene-view` recipe | Exactly what the user's Scene view shows, plus camera pose and selection | Open |
-| `AvatarAgentCrossSection.Export` + `tools/plot_avatar_sections.py` | Nine slices near an anchor bone, through the posed meshes, with crossings marked: proof of clipping or clearance that a render can't give. Use `-renderers` to compare a few meshes, and `-anchor` for the area you care about | Closed |
+| `AvatarAgentCrossSection.Export` + `tools/plot_avatar_sections.py` | Slices anywhere through the posed meshes, with crossings marked, and depths and gaps in millimetres: proof of clipping or clearance that a render can't give. See [Check fit with cross-sections](#check-fit-with-cross-sections) | Closed |
 | Tools > Avatar Agent > Cross Section | The same as a live window, with the plane drawn in the Scene view, and optional clipping. An optional "Compare with" object (say, an outfit before fitting) is sliced relative to its placement when chosen (its "home") and drawn in orange, so moving it afterwards shows as an offset ("Reset compare home" re-zeroes), and the same root-relative plane cuts both side by side, in the slice view and with Scene-view clipping (the clip shader switches to a second plane past the midpoint between them). "Align compare to avatar root" overlays them instead. One colour per target, or per mesh as an option. Scroll zooms the slice preview about the cursor, dragging pans, double-click resets. Renderer filters accept names or path prefixes. `AvatarCrossSectionWindow.OpenWith` opens it preset | Open |
 | `AvatarAgentFirstPerson.Render` | Approximately what the wearer sees, on a built copy. `-back 0,2,4,6` compares view positions further back (see below) | Closed |
 | Tools > Avatar Agent > Head Props | The wearer's view of the avatar in the scene, following along while you move something on the head (see below) | Open |
@@ -204,31 +204,45 @@ it unnecessary.
 Do this without being asked whenever meshes sit on or near each other. Slice before the first change, to see the real
 problem, and after each change, to see whether it helped. Look at the plot as well as the crossing counts.
 
-With Unity closed on the project:
+With Unity closed on the project, from the agentic-unity folder:
 
 ```sh
-Unity -batchmode -force-vulkan -projectPath PROJECT -executeMethod AvatarAgentCrossSection.Export \
-  -avatarScene Assets/VRUnityGenerated/Draft.unity -out /tmp/before.json -renderers Body,Shirt -anchor Chest -logFile /tmp/section.log
-uv run tools/plot_avatar_sections.py /tmp/before.json /tmp/before.png --pair Body:Shirt
+uv run tools/unity_worker.py PROJECT run unity/avatar/AvatarAgentCrossSection.cs unity/avatar/AvatarMeshGeometry.cs \
+  --call AvatarAgentCrossSection.Export -- -avatarScene Assets/VRUnityGenerated/Draft.unity -out /tmp/before.json -anchor Chest
+uv run tools/plot_avatar_sections.py /tmp/before.json /tmp/before.png --pair Body:Shirt --radius 0.2 --depth Body:Shirt
 ```
-
-`Export` can't be called through the warm worker, because it ends the editor. For repeated checks there, call
-`AvatarAgentCrossSection.Capture(avatar, renderers, anchor)` from your own `run` script and write the result with
-`JsonUtility.ToJson`.
 
 With Unity open, write this to `Library/VRUnityAgent/CrossSections/request.json` in the project, then plot the
 `before.json` that appears beside it (errors go to `error.txt`). Use a new label each time:
 
 ```json
-{"command":"capture","label":"before","renderers":["Body","Shirt"],"anchor":"Chest"}
+{"command":"capture","label":"before","renderers":["Body","Shirt"],"hidden":["Coat"],"anchor":"Chest"}
 ```
 
-- `-anchor` is a Unity humanoid bone name (`Head` if left out). The nine slices are fixed: X at 0 and ±4 cm, Z at 0
-  and ±5 cm, and Y at 5, 10 and 15 cm above the bone. Pick the bone nearest the problem, and for the Y slices one below it.
-- It slices active skinned meshes in the scene's current pose. Plain `MeshRenderer` objects are left out, and a
-  crossing that only happens in another pose won't show.
+Export (`-name` headless, or the same field in the request):
+
+- `-anchor`: the Unity humanoid bone that coordinates are measured from (`Head` if left out). Pick the one nearest the problem.
+- `-renderers`: only these meshes, by name or path. Left out, every visible mesh is taken.
+- `-hidden`: also these switched-off meshes, such as clothes behind a menu toggle.
+
+Plot. The export holds the whole meshes, so other slices need no new export:
+
+- `--slices X=0,X=0.04,Y=-0.1`: where to cut, in metres from the anchor. X is across (a side view), Y is up, Z is forward. The
+  default is X at 0 and ±4 cm, Z at 0 and ±5 cm, and Y at 5, 10 and 15 cm above the anchor.
+- `--radius 0.2`: show and count only this many metres around the anchor. Without it a whole body fills the picture.
+- `--pair A:B`: which meshes to check for crossings. Left out, all are checked against each other.
+- `--depth A:B`: over the whole mesh, not only in the slices: how many of A's vertices are inside B, how deep and where, and the
+  gap for the rest. For a body under a shirt, "inside" is right, and the vertices left outside are the ones poking through.
+  Vertices nearest to an open edge of B, such as past a neck opening, are counted apart, as inside means nothing there.
+- `--points hair.json`: draws, and measures with `--depth`, points or lines from a file. For things Unity has no usable mesh
+  for, such as strand hair drawn by a shader. The format is in the tool's `--help`.
+
+Limits:
+
+- It shows the scene's current pose. A crossing that only happens in another pose won't show.
+- Shader-drawn hair and other meshes that a shader moves are cut where their raw vertices are, which can be meaningless.
 - No crossings isn't proof on its own: a mesh can be entirely inside another, or cross between two slices. Check the
-  order of the lines in the plot.
+  order of the lines in the plot, or use `--depth`.
 
 ## Things on the head, and the view position
 
